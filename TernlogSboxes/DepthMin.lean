@@ -1,0 +1,12 @@
+import TernlogSboxes.DepthMin.S0
+import TernlogSboxes.DepthMin.S1
+import TernlogSboxes.DepthMin.S2
+import TernlogSboxes.DepthMin.S4
+import TernlogSboxes.DepthMin.S5
+import TernlogSboxes.DepthMin.S6
+import TernlogSboxes.DepthMin.S0i
+import TernlogSboxes.DepthMin.S1i
+import TernlogSboxes.DepthMin.S2i
+import TernlogSboxes.DepthMin.S4i
+import TernlogSboxes.DepthMin.S5i
+import TernlogSboxes.DepthMin.S6i

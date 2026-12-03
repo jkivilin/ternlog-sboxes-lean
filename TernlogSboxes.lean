@@ -1,0 +1,11 @@
+import TernlogSboxes.Basic
+import TernlogSboxes.Bitslice
+import TernlogSboxes.Serpent
+import TernlogSboxes.Classes
+import TernlogSboxes.ClassSummary
+import TernlogSboxes.SerpentDepth
+import TernlogSboxes.MinSerpent
+import TernlogSboxes.MinSerpent8
+import TernlogSboxes.ClassMin
+import TernlogSboxes.CanonAll
+import TernlogSboxes.DepthMin

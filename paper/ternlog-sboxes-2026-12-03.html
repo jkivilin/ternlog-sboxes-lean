@@ -1,0 +1,1689 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bitsliced 4-bit S-boxes with AVX-512 ternary logic</title>
+<style>
+:root { --fg: #1d1d1f; --bg: #fdfdfc; --muted: #666; --rule: #ddd; --code: #f3f2ef; --link: #1a55a8; }
+@media (prefers-color-scheme: dark) {
+  :root { --fg: #e6e6e3; --bg: #171717; --muted: #9a9a96; --rule: #3a3a3a; --code: #222; --link: #8ab4f8; }
+}
+html { background: var(--bg); color: var(--fg); }
+body { max-width: 46rem; margin: 2.5rem auto; padding: 0 1rem; font: 17px/1.55 Georgia, "Times New Roman", serif; }
+h1 { font-size: 1.6rem; line-height: 1.25; margin-bottom: 0.2rem; }
+h2 { font-size: 1.2rem; margin-top: 2.2rem; }
+h3 { font-size: 1.02rem; margin-top: 1.6rem; }
+.byline { color: var(--muted); margin-top: 0; }
+.abstract { border-left: 3px solid var(--rule); padding-left: 1rem; color: var(--fg); }
+a { color: var(--link); }
+code, pre { font: 14px/1.4 ui-monospace, "SF Mono", Menlo, Consolas, monospace; }
+code { background: var(--code); padding: 0 0.2em; border-radius: 3px; }
+pre { background: var(--code); padding: 0.7rem 0.9rem; overflow-x: auto; border-radius: 4px; }
+pre code { background: none; padding: 0; }
+table { border-collapse: collapse; margin: 1rem 0; font-size: 15px; }
+th, td { border-bottom: 1px solid var(--rule); padding: 0.25rem 0.6rem; text-align: right; vertical-align: top; }
+th { font-weight: 600; }
+td.l, th.l { text-align: left; }
+td.prog { text-align: left; font: 12.5px/1.35 ui-monospace, Menlo, Consolas, monospace; }
+.wide { overflow-x: auto; }
+.note { color: var(--muted); font-size: 15px; }
+.progs { display: grid; grid-template-columns: repeat(auto-fill, minmax(16rem, 1fr)); gap: 0 0.8rem; }
+.progs pre { margin: 0.4rem 0; }
+@page { size: A4; margin: 18mm 17mm 20mm;
+  @bottom-center { content: counter(page) " / " counter(pages); font: 9pt Georgia, serif; color: #666; } }
+@media print {
+  :root { --fg: #000; --bg: #fff; --muted: #555; --rule: #ccc; --code: #f3f2ef; --link: #1a55a8; }
+  body { max-width: none; margin: 0; padding: 0; font-size: 10.5pt; }
+  code, pre { font-size: 8.5pt; }
+  table { font-size: 9.5pt; }
+  td.prog { font-size: 8pt; }
+  .note { font-size: 9.5pt; }
+  pre { white-space: pre-wrap; overflow: visible; break-inside: avoid; }
+  .wide { overflow: visible; }
+  h2, h3 { break-after: avoid; }
+  tr { break-inside: avoid; }
+}
+</style>
+</head>
+<body>
+
+<h1>Bitsliced 4-bit S-boxes with AVX-512 ternary logic</h1>
+<p class="byline">Jussi Kivilinna &middot; November 2026, revised December 2026 &middot; version 2026-12-03</p>
+
+<p class="abstract">AVX-512 <code>vpternlogd</code> computes any 3-input boolean
+function in one instruction. I searched, with a SAT solver, for the shortest
+straight-line programs of such gates for the Serpent S-boxes and for every
+affine equivalence class of 4-bit permutations, and confirmed the gate counts
+with an exhaustive search. Every Serpent S-box and its
+inverse needs 7 or 8 gates, against 9&ndash;13 logic instructions that GCC
+generates from the classic Osvik sequences. On Zen&nbsp;5, where chains of
+these instructions take 2 cycles per step, the round's critical path matters more
+than the gate count, so a second search minimises the critical path across
+the whole round. For the 302 affine classes of 4-bit permutations, the cheapest member of every class needs at most 7 gates, and only two classes need 7; all minimums are proven and all programs are listed in appendix C. The gate counts, the class minimums and
+most of the depth results are also proved in Lean (appendix E).</p>
+
+<h2>1. Introduction</h2>
+
+<p><a href="https://www.cl.cam.ac.uk/~rja14/serpent.html">Serpent</a> is
+specified in bitslice form: each round applies one of eight 4-bit S-boxes to
+32 columns of four 32-bit words, so an S-box is a short sequence of boolean
+instructions on whole registers.
+<a href="https://www.ii.uib.no/~osvik/pub/aes3.pdf">Osvik (2000)</a> found
+sequences for x86 with only five registers and two-operand instructions; those
+sequences are still what most Serpent implementations use, including the SIMD
+ones (see e.g. <a href="https://randombit.net/bitbashing/posts/serpent_in_simd.html">Speeding
+up Serpent: SIMD Edition</a>).</p>
+
+<p>AVX-512 changes the cost model. There are 32 vector registers, the
+two-input logic instructions have non-destructive three-operand forms, and
+<code>vpternlogd a, b, c, imm</code> replaces <code>a</code> with an
+arbitrary 3-input function of <code>a, b, c</code>, given by the 8-bit truth
+table <code>imm</code>. A compiler can merge some two-input operations into
+ternlog instructions, but only greedily: compiled for AVX-512 with GCC&nbsp;15,
+Osvik's sequences of 16&ndash;20 instructions per S-box (including one or two
+register copies and up to two NOTs) become 9&ndash;13 logic instructions. The
+question here is how few ternlog gates are needed when the S-box is searched
+for directly.</p>
+
+<p>Ullrich et al. studied the same question for two-input instructions over all
+affine equivalence classes of 4-bit permutations, and found the cheapest
+members of 272 of the 302 classes before their search became too expensive.
+The ternlog version of that question turns out to be small enough to answer
+completely.</p>
+
+<p>Heuristic searches with ternlog gates already exist.
+<a href="https://joss.theoj.org/papers/10.21105/joss.02946">sboxgates</a>
+(Dansarie, 2021) can build circuits from 3-input lookup tables, and
+<a href="https://ceur-ws.org/Vol-3421/paper2.pdf">Sovyn et al. (2023)</a>
+give ternlog counts for 225 4-bit S-boxes, the Serpent S-boxes among them.
+Their Serpent counts are the ones proven minimal here (section 3.1). What is
+new here is the proof of minimality, the depth across the whole round, and
+the complete search over all classes.</p>
+
+<h2>2. Model and search</h2>
+
+<p>A <i>gate</i> here is one ternary-logic instruction: an arbitrary Boolean
+function of three inputs, a 3-input lookup table selected by
+<code>imm</code>. The gate count is therefore the circuit size over the full
+3-input basis, not a count of traditional two-input gates.</p>
+
+<p>An S-box is a program of <i>k</i> gates
+<code>t<sub>i</sub> = T(a, b, c; imm)</code>, where <code>a, b, c</code> are
+earlier values (inputs <code>x0..x3</code> or earlier gates) and
+<code>T</code> is the ternlog function. Every two-input operation, including
+<code>andnot</code>, is a special case, and NOT is free because it folds into
+<code>imm</code>. The cost is <i>k</i>; register allocation is left to the
+compiler. Each value is a 16-bit truth table over the 16 possible inputs, so
+the whole search fits in a SAT instance:</p>
+
+<ul>
+<li>one-hot selector variables pick the three operands of each gate, with
+<code>a &lt; b &lt; c</code> since <code>imm</code> can absorb any operand
+permutation;</li>
+<li>8 free variables per gate hold <code>imm</code>, and 16 clauses per input
+row tie the gate output to its operands;</li>
+<li>each output must equal one gate's truth table.</li>
+</ul>
+
+<p>Symmetry breaking keeps the instances small: gate values are normalised to
+0 at input 0 (complements are free), all gate values are distinct and used,
+and adjacent independent gates are kept in a fixed order. The gate count is
+raised until the instance becomes satisfiable, so the first solution is
+optimal, given that the symmetry breaking keeps at least one optimal program.
+Appendix D gives the full encoding and the argument for that. The gate counts, and except
+for S3 the depth results of section 3.3 at the minimum gate count, are also
+confirmed by a separate exhaustive search (sections 3.3 and 4), and most
+results are proved in Lean with searches that are themselves proved complete
+(appendix E). The solver is
+<a href="https://github.com/msoos/cryptominisat">CryptoMiniSat</a> 5.11;
+every result is checked by simulation. This is the approach of
+<a href="https://eprint.iacr.org/2016/198">Stoffelen</a>, with ternlog gates
+and without register modelling.</p>
+
+<h2>3. Serpent</h2>
+
+<h3>3.1 Gate count</h3>
+
+<p>All sixteen Serpent S-boxes (S0&ndash;S7 and their inverses) need 7 gates,
+except S3, S7, SI3 and SI7 which need 8. In every case one gate fewer is
+impossible: the SAT search finds no program, and neither does the exhaustive
+search of section 4 run on the S-box itself, which takes under a minute per
+S-box. Both counts are also proved in Lean (appendix E). The heuristic search of Sovyn et al. reaches the same counts. The
+programs are in appendix A.1. Compiled one S-box at a time with
+GCC&nbsp;15 (inputs loaded from memory, outputs stored), they give exactly
+7&ndash;8 logic instructions, against 9&ndash;13 for the Osvik versions: 58
+instead of 88 for the encryption S-boxes and 58 instead of 92 for
+decryption.</p>
+
+<p>These counts leave out register copies. <code>vpternlogd</code> overwrites
+its first operand, so when that value is still needed the compiler first
+copies it with <code>vmovdqa64</code>. On Zen&nbsp;5 a copy adds no
+measurable latency (it is handled at register rename), but it takes a
+front-end slot; section 3.4 counts them.</p>
+
+<h3>3.2 Latency</h3>
+
+<p>Gate count is the right measure when a CPU is limited by instruction
+throughput. On Zen&nbsp;5, however, a chain of dependent 512-bit operations,
+each using the previous result, takes about 2 cycles per operation (timed
+against a chain of scalar adds):</p>
+
+<table>
+<tr><th class="l">instruction (zmm)</th><th>Zen 5, per step of a dependent chain</th></tr>
+<tr><td class="l"><code>vpxord</code>, <code>vpandd</code>, <code>vpandnd</code>, <code>vprold</code>, <code>vpslld</code></td><td>≈2 cycles</td></tr>
+<tr><td class="l"><code>vpternlogd</code> (any imm)</td><td>≈2 cycles</td></tr>
+<tr><td class="l"><code>vmovdqa64</code> register copy</td><td>≈0 (renamed)</td></tr>
+</table>
+
+<p>This is a property of such chains rather than one latency per
+instruction: <a href="https://uops.info">uops.info</a> measures 1 or 2 cycles
+on Zen&nbsp;5, depending on which operand carries the dependency. A bitsliced
+S-box, the linear transform and the key mixing are all chains of this kind.
+An implementation that interleaves only a few independent blocks per round is
+then latency bound, and a gate-count optimal S-box can have a longer
+dependency chain through the round than a less compact one. On Zen&nbsp;4
+and Tiger Lake, uops.info lists 1 cycle for these operations.</p>
+
+<h3>3.3 Depth across the round</h3>
+
+<p>The S-box depth alone is not the right measure, because the chain runs
+through the linear transform (LT) and key mixing. For each S-box the search
+minimises</p>
+
+<pre><code>max over outputs k ( max over inputs j (A[j] + D[j][k]) + T[k] + P[k] )</code></pre>
+
+<p>where <code>D[j][k]</code> is the longest gate path from input <i>j</i> to
+output <i>k</i>, <code>A</code> the relative arrival time of each input from
+the previous LT, <code>T</code> the remaining path from each output through
+the next LT, and <code>P[k]</code> = 1 when output <i>k</i> is not a native
+two-input operation: a following XOR, such as the round key, can be merged
+into a native operation as one ternlog, but not into a ternlog. The values
+assume the usual round structure (key XOR, S-box, LT for encryption; inverse
+LT, inverse S-box, key XOR for decryption) with a 3-way XOR as one ternlog
+and a rotate or shift as one operation. A and T are computed from the LT
+alone, as if all its inputs arrived together; the real arrival times also
+depend on the output depths of the neighbouring S-box, which the model
+ignores. Encryption has A&nbsp;=&nbsp;(3,0,3,1),
+T&nbsp;=&nbsp;(2,1,2,0), P&nbsp;=&nbsp;0, and decryption has
+A&nbsp;=&nbsp;(0,0,0,1), T&nbsp;=&nbsp;(1,0,0,0). The search keeps a bound on
+this objective and lowers it until the instance is unsatisfiable.</p>
+
+<p>Every output bit of a Serpent S-box depends on all four inputs. For
+encryption this bounds the objective at 6: every output depends on x0, which
+arrives at 3, so output 0 has depth at least 4, plus T[0]&nbsp;=&nbsp;2. For
+decryption the same argument gives only 3. Objective 3 would need output 0 to
+be a native operation on x3 and a one-gate function of x0, x1, x2; the
+output is balanced, so that operation must be XOR, and no inverse Serpent
+S-box has <code>y0 = x3 &oplus; f(x0, x1, x2)</code>. The bound for
+decryption is therefore 4. Both bounds hold for programs of any size, and both
+are proved in Lean (appendix E).</p>
+
+<p>Decryption reaches 4 for every inverse S-box when one or two extra gates
+are allowed. Encryption reaches 7 with at most one extra gate, and 6 is
+proven impossible even with two extra gates.</p>
+
+<p>The objective at the minimum gate count is confirmed by the exhaustive
+search of section 4, extended to this model. A value's depth is the smallest
+over all operand triples that compute it, counting only the operands it
+depends on; whether an output is a native operation is decided once the
+program is complete, over every polarity of the hidden gates; and a gate is
+moved before its predecessor only if it reaches the same depth, and for an
+output the same native options, without it. Every program found is checked
+with the SAT searcher's own objective. For the twelve S-boxes with 7 gates
+the search finds a program at the value in the table and none one level
+lower; this is also proved in Lean (appendix E). For S7 and SI7 at 8 gates, where the SAT search timed out, it finds
+none one level lower (in 56 and 35 minutes on 32 threads), so their values
+are exact as well. SI3 is at the bound of 4, and only for S3 is the level
+below its 7 excluded by SAT alone. The results with extra gates rest on the
+SAT search alone, and for decryption on one restriction of it (appendix
+D.5).</p>
+
+<table>
+<tr><th class="l">S-box</th><th>min gates</th><th>first solution</th><th>lowest at min gates</th><th>chosen gates</th><th>chosen objective</th></tr>
+<tr><td class="l">S0</td><td>7</td><td>9</td><td>8</td><td>8</td><td>7</td></tr>
+<tr><td class="l">S1</td><td>7</td><td>9</td><td>7</td><td>7</td><td>7</td></tr>
+<tr><td class="l">S2</td><td>7</td><td>9</td><td>7</td><td>7</td><td>7</td></tr>
+<tr><td class="l">S3</td><td>8</td><td>8</td><td>7</td><td>8</td><td>7</td></tr>
+<tr><td class="l">S4</td><td>7</td><td>11</td><td>8</td><td>8</td><td>7</td></tr>
+<tr><td class="l">S5</td><td>7</td><td>10</td><td>8</td><td>8</td><td>7</td></tr>
+<tr><td class="l">S6</td><td>7</td><td>10</td><td>8</td><td>8</td><td>7</td></tr>
+<tr><td class="l">S7</td><td>8</td><td>9</td><td>8</td><td>9</td><td>7</td></tr>
+<tr><td class="l">SI0</td><td>7</td><td>6</td><td>5</td><td>8</td><td>4</td></tr>
+<tr><td class="l">SI1</td><td>7</td><td>6</td><td>6</td><td>8</td><td>4</td></tr>
+<tr><td class="l">SI2</td><td>7</td><td>8</td><td>5</td><td>8</td><td>4</td></tr>
+<tr><td class="l">SI3</td><td>8</td><td>8</td><td>4</td><td>8</td><td>4</td></tr>
+<tr><td class="l">SI4</td><td>7</td><td>7</td><td>7</td><td>8</td><td>4</td></tr>
+<tr><td class="l">SI5</td><td>7</td><td>8</td><td>6</td><td>8</td><td>4</td></tr>
+<tr><td class="l">SI6</td><td>7</td><td>8</td><td>5</td><td>9</td><td>4</td></tr>
+<tr><td class="l">SI7</td><td>8</td><td>6</td><td>5</td><td>9</td><td>4</td></tr>
+</table>
+
+<p>"First solution" is the objective of the program the gate-count search
+returned first, with no depth objective. These programs are the
+"fewest gates" set of section 3.4 and are listed in appendix A.3.</p>
+
+<p>The depth-optimised programs, with one or two extra gates where that
+lowers the objective, are in appendix A.2.</p>
+
+<h3>3.4 Performance</h3>
+
+<p>The depth-optimised S-boxes of appendix A.2 have been posted as a patch to
+libgcrypt's AVX-512 Serpent implementation (Kivilinna, 2026), replacing
+S-boxes derived from Osvik's. ECB throughput of Serpent-128 in cycles per
+byte, before and after. The percentages are the change in cycles per byte;
+the patch message gives the same results as throughput gains (27% and 14% on
+Zen&nbsp;5). The patch also lists an Intel Core i3-1115G4 (Tiger Lake)
+measured with turbo; the Tiger Lake figures used here are the base-clock runs
+in the next table.</p>
+
+<table>
+<tr><th class="l">CPU</th><th>encryption</th><th>decryption</th></tr>
+<tr><td class="l">AMD Ryzen 9 9950X3D (Zen 5)</td><td>2.10 &rarr; 1.65 (&minus;21%)</td><td>1.77 &rarr; 1.55 (&minus;12%)</td></tr>
+<tr><td class="l">AMD Ryzen 9 7900X (Zen 4)</td><td>2.66 &rarr; 2.23 (&minus;16%)</td><td>2.55 &rarr; 2.30 (&minus;10%)</td></tr>
+</table>
+
+<p>A second set of runs compares all four S-box sets on the same machines:
+Osvik's, the fewest gates with no depth objective (appendix A.3), the fewest gates with the
+lowest depth at that count (appendix A.1), and the depth-optimised set
+(appendix A.2). All four are written like the patch, with <code>^</code> for
+XOR, which matters to GCC (see below). ECB cycles per byte of libgcrypt's
+AVX-512 Serpent-128 (<code>tests/bench-slope</code>, GCC&nbsp;15.2, boost or
+turbo off), encryption / decryption:</p>
+
+<table>
+<tr><th class="l">CPU</th><th>Osvik</th><th>fewest gates</th><th>fewest gates, lowest depth (A.1)</th><th>depth-optimised (A.2)</th></tr>
+<tr><td class="l">Zen 5 (4.32 GHz)</td><td>2.10 / 1.77</td><td>1.94 / 1.84</td><td>1.69 / 1.64</td><td>1.65 / 1.55</td></tr>
+<tr><td class="l">Zen 4 (4.65 GHz)</td><td>2.67 / 2.56</td><td>2.36 / 2.40</td><td>2.28 / 2.28</td><td>2.23 / 2.30</td></tr>
+<tr><td class="l">Tiger Lake (2.99 GHz)</td><td>1.92 / 1.97</td><td>1.69 / 1.82</td><td>1.66 / 1.80</td><td>1.72 / 1.81</td></tr>
+</table>
+<p class="note">Cycles per byte are nanoseconds per byte times the measured
+clock. The same statically linked binaries ran on all three machines. On
+Zen&nbsp;5 and Zen&nbsp;4 the four sets ran at the same time on separate
+physical cores, in two passes with the sets rotated between cores; the
+figures are the mean, and the passes differ by at most 0.005 cycles per byte.
+Tiger Lake has two cores, so there the sets ran one at a time on one core, six
+runs each. Its decryption lands on one of two levels from run to run of the
+same binary, 0.1 to 0.2 cycles per byte apart, and in ECB and CBC mode
+independently within a run, which points to memory layout rather than the
+S-boxes.
+The Tiger Lake figures are the fastest of the six runs. Within the faster
+level the runs of a set differ by at most 0.02 (one Osvik encryption run was
+0.05 slower), and every Tiger Lake comparison below holds for all runs at that
+level. Apart from A.2's slower encryption (0.06), though, the figures of the
+ternlog sets differ there by 0.01 to 0.03, little more than that spread, and
+the nearest runs of two sets are less than 0.01 apart, so their order on Tiger
+Lake is only weakly established.</p>
+
+<p>On Zen&nbsp;5 the gate count alone made decryption slower than Osvik's
+S-boxes (1.84 against 1.77 cycles per byte), although it has 58 logic
+instructions per set of eight S-boxes instead of 92. Lowering the depth at the
+same gate count gained 13% for encryption and 11% for decryption, and the
+extra gates of A.2 another 2% and 5%. On Zen&nbsp;4 and Tiger Lake, where
+these operations take one cycle, lowering the depth at the same gate count
+gained 3% and 5% on Zen&nbsp;4 and 2% and 1% on Tiger Lake. The extra gates
+of A.2 do not clearly pay off on these two CPUs: on Zen&nbsp;4 they gain 2% for
+encryption and cost 1% for decryption, and on Tiger Lake they cost 4% for encryption and 1% for decryption. A.2 is
+clearly the fastest set only on Zen&nbsp;5.</p>
+
+<p>Register copies do not decide the ranking. Instructions in libgcrypt's
+encryption and decryption functions compiled with GCC&nbsp;15 (one loop
+iteration runs eight rounds on two interleaved groups of 16 blocks), with the
+zmm register copies among them in parentheses:</p>
+
+<table>
+<tr><th class="l">S-boxes</th><th>encryption</th><th>decryption</th></tr>
+<tr><td class="l">Osvik</td><td>714 (152)</td><td>749 (186)</td></tr>
+<tr><td class="l">fewest gates</td><td>607 (108)</td><td>611 (94)</td></tr>
+<tr><td class="l">fewest gates, lowest depth (A.1)</td><td>645 (141)</td><td>625 (104)</td></tr>
+<tr><td class="l">depth-optimised (A.2)</td><td>664 (149)</td><td>651 (120)</td></tr>
+</table>
+<p class="note">Written with <code>_mm512_xor_si512</code> instead of
+<code>^</code>, the same programs compile to 622 (119) and 613 (86) for the
+fewest-gates set, 643 (140) and 626 (99) for A.1 and 667 (152) and 655 (110)
+for A.2. Like the timings, these counts depend on the compiler and on how the
+source is written.</p>
+
+<p>The lowest-depth set has more instructions and more copies than the
+fewest-gates set without a depth objective, and is still faster on all
+three CPUs.</p>
+
+<p>The isolated counts of section 3.1 overstate the saving in decryption.
+Without copies, one loop iteration of Osvik's S-boxes has 562 instructions
+for encryption and 563 for decryption, and the fewest-gates set 499 and 517.
+That is 63 and 46 fewer, where the isolated counts predict 60 and 68. In
+decryption the round-key XOR follows the S-box, and GCC can merge it into a
+final two-input operation, the effect P models in section 3.3. Compiled alone
+with the key XOR, the eight inverse S-boxes take 113 logic instructions for
+Osvik's set (11 of the 32 XORs merged), 86 for the fewest-gates set (4 merged:
+its native XOR outputs that feed nothing else) and 93 for A.2 (5 merged). That
+predicts 54 fewer per loop iteration, so the merging accounts for 14 of the 22
+instructions missing from the saving; the rest is not explained here. In
+encryption the key XOR comes before the S-box, and the in-context difference
+is close to the isolated count. The merging is part of why the fewest-gates
+set loses to Osvik's in decryption on Zen&nbsp;5.</p>
+
+<p>How the XORs are written matters to GCC. <code>_mm512_xor_si512</code>
+compiles to an XOR of 32-bit elements (<code>vpxord</code>), and GCC does not
+merge it with the key XOR, a <code>^</code> on 64-bit elements; written that
+way, the fewest-gates and A.1 sets merge none of their key XORs. The
+<code>^</code> versions in the table have fewer instructions but are not
+faster on Zen&nbsp;5. An earlier run of the <code>_mm512_xor_si512</code>
+versions measured 1.90&nbsp;/&nbsp;1.82 and 1.69&nbsp;/&nbsp;1.62 cycles per
+byte, against 1.94&nbsp;/&nbsp;1.84 and 1.69&nbsp;/&nbsp;1.64 here. That run
+used another setup (shared libraries, one set at a time), so its differences
+of up to 0.04 are suggestive at most, even though Osvik's set and A.2, the
+same code in both runs, agreed within 0.01.</p>
+
+<h2>4. All 4-bit permutation classes</h2>
+
+<p>Two S-boxes are affine equivalent if
+<code>S'(x) = B&middot;S(A&middot;x &oplus; a) &oplus; b</code> for invertible
+<code>A</code>, <code>B</code>; equivalent S-boxes have the same differential
+and linear properties, and there are 302 classes of 4-bit permutations
+(De Canni&egrave;re, 2007). For representatives I took the 272 given by Ullrich
+et al. and found the remaining 30 by computing an affine canonical form
+(lexicographically smallest member, by brute force over the input map with
+the output map chosen greedily) for random permutations until all 302 classes
+had appeared.</p>
+
+<p>To find the cheapest member of a class, the SAT instance also chooses
+<code>A</code>, <code>a</code> and <code>B</code> (the output constant is free
+in this model): row by row it computes <code>B&middot;S(A&middot;x &oplus; a)</code>
+from the representative's table and requires the program outputs to match.
+Requiring the result to be a permutation forces <code>A</code> and
+<code>B</code> to be invertible. Each solution is checked both by simulation
+and by an independent affine-equivalence test.</p>
+
+<p>For classes 1-8_5 and 1-8_6 the 6-gate SAT instance did not finish in
+12 hours on 16 threads. The work is in finding <code>A</code> and
+<code>B</code>, not the program, so I removed them from the search: with
+<code>a</code> = 0 and the columns of <code>A</code> sorted (column order
+only relabels the inputs) there are 840 input maps, and for a fixed
+<code>A</code> the outputs must be 4 linearly independent components
+<code>u&middot;S(A&middot;x)</code>, that is 4 of 15 fixed tables.
+A depth-first search over programs then tries, at an output gate, only the
+remaining tables that are a function of 3 available values, and at a hidden
+gate every function of every 3 available values. A program with k gates and
+4 outputs has only k&nbsp;&minus;&nbsp;4 hidden gates, so the exhaustive 6-gate
+search takes 4 seconds per class on 32 threads. It agrees with SAT on all
+243 other classes without affine components (a program at the class
+minimum, none with one gate fewer), and finds no 6-gate program for 1-8_5 or
+1-8_6, also with its gate-ordering pruning switched off. With <code>A</code>
+fixed to the identity and each output fixed to the corresponding S-box bit,
+the same search confirms the Serpent gate counts of section 3.1. The class
+minimums, the canonical forms, and that the 302 classes cover all 4-bit
+permutations are proved in Lean (appendix E).</p>
+
+<p>All 302 classes are solved. The cheapest member needs
+at most 7 gates, and every minimum is proven (one gate fewer is impossible for the whole class). For 97 of the 272 representatives of
+Ullrich et al., which are the cheapest members of their classes in two-input
+instructions, the class has a cheaper ternlog member. Number of classes by two-input cost (Ullrich et al.)
+and ternlog cost:</p>
+
+<table>
+<tr><th class="l">two-input cost</th><th>0 gates</th><th>1 gate</th><th>2 gates</th><th>3 gates</th><th>4 gates</th><th>5 gates</th><th>6 gates</th><th>7 gates</th><th>classes</th></tr>
+<tr><td class="l">0</td><td>1</td><td></td><td></td><td></td><td></td><td></td><td></td><td></td><td>1</td></tr>
+<tr><td class="l">3</td><td></td><td>1</td><td></td><td></td><td></td><td></td><td></td><td></td><td>1</td></tr>
+<tr><td class="l">4</td><td></td><td></td><td>1</td><td></td><td></td><td></td><td></td><td></td><td>1</td></tr>
+<tr><td class="l">5</td><td></td><td></td><td>3</td><td></td><td></td><td></td><td></td><td></td><td>3</td></tr>
+<tr><td class="l">6</td><td></td><td></td><td>1</td><td>1</td><td></td><td></td><td></td><td></td><td>2</td></tr>
+<tr><td class="l">7</td><td></td><td></td><td></td><td>10</td><td></td><td></td><td></td><td></td><td>10</td></tr>
+<tr><td class="l">8</td><td></td><td></td><td></td><td>4</td><td>6</td><td></td><td></td><td></td><td>10</td></tr>
+<tr><td class="l">9</td><td></td><td></td><td></td><td></td><td>20</td><td></td><td></td><td></td><td>20</td></tr>
+<tr><td class="l">10</td><td></td><td></td><td></td><td></td><td>15</td><td>13</td><td></td><td></td><td>28</td></tr>
+<tr><td class="l">11</td><td></td><td></td><td></td><td></td><td>1</td><td>66</td><td></td><td></td><td>67</td></tr>
+<tr><td class="l">12</td><td></td><td></td><td></td><td></td><td></td><td>53</td><td>27</td><td></td><td>80</td></tr>
+<tr><td class="l">13</td><td></td><td></td><td></td><td></td><td></td><td>8</td><td>41</td><td></td><td>49</td></tr>
+<tr><td class="l">13+ (not found)</td><td></td><td></td><td></td><td></td><td></td><td>5</td><td>23</td><td>2</td><td>30</td></tr>
+</table>
+
+<p>Classes of the Serpent S-boxes, with the cheapest ternlog member of the
+class and the cost of the S-box itself (fixed input and output bits):</p>
+
+<table>
+<tr><th class="l">S-boxes</th><th>class</th><th>two-input cost</th><th>class minimum</th><th>these S-boxes</th></tr>
+<tr><td class="l">S0, S1<sup>-1</sup></td><td>15</td><td>10</td><td>4</td><td>7</td></tr>
+<tr><td class="l">S1, S0<sup>-1</sup></td><td>14</td><td>10</td><td>4</td><td>7</td></tr>
+<tr><td class="l">S2, S6, S2<sup>-1</sup>, S6<sup>-1</sup></td><td>16</td><td>11</td><td>5</td><td>7</td></tr>
+<tr><td class="l">S3, S7, S3<sup>-1</sup>, S7<sup>-1</sup></td><td>12</td><td>13+</td><td>6</td><td>8</td></tr>
+<tr><td class="l">S4, S5</td><td>9</td><td>11</td><td>5</td><td>7</td></tr>
+<tr><td class="l">S4<sup>-1</sup>, S5<sup>-1</sup></td><td>10</td><td>12</td><td>5</td><td>7</td></tr>
+</table>
+
+<p>The Serpent classes agree with Ullrich et al.; S3 and S7, which they
+list as not found, are in class 12. Every Serpent S-box needs two or
+three gates more than the cheapest member of its class: the class minimum
+assumes that the affine maps are absorbed elsewhere, and Serpent's linear
+layer is fixed.</p>
+
+<p>Appendix B classifies the 4-bit S-boxes of other ciphers: lightweight
+designs such as PRESENT, GIFT, SKINNY-64, PRINCE, Midori and LBlock, older
+ciphers and hash functions such as Lucifer, JH and Luffa, Magma and the other
+GOST 28147 parameter sets, the permutations inside Twofish, the 4-bit
+mini-boxes of Whirlpool, Khazad and CLEFIA, the 4-bit components of the
+Streebog/Kuznyechik S-box, and the rows of the DES S-boxes.</p>
+
+<p>Ternlog cost is roughly half the two-input cost. The 30 classes beyond
+Ullrich et al.'s search include the eight classes 1&ndash;8. Classes
+1&ndash;16 are the optimal ones (maximum differential probability 1/4,
+maximum linear correlation 1/2), and classes 1&ndash;8 also have the fewest
+differentials and linear approximations that reach those maxima. Class 13,
+the cheapest optimal class in two-input instructions (9, the class of the
+Noekeon S-box), needs 4 ternlog gates. Among the optimal classes, the
+cheapest in ternlog gates (classes 13, 14, 15, 4 gates) have the most
+differentials and approximations at those maxima, while classes 1&ndash;8,
+with the fewest, need 5&ndash;7 gates.</p>
+
+<h2>References</h2>
+<ul>
+<li>D. A. Osvik, <a href="https://www.ii.uib.no/~osvik/pub/aes3.pdf">Speeding up Serpent</a>, Third AES Candidate Conference, 2000.</li>
+<li>M. Ullrich, C. De Canni&egrave;re, S. Indesteege, &Ouml;. K&uuml;&ccedil;&uuml;k, N. Mouha, B. Preneel, Finding Optimal Bitsliced Implementations of 4&times;4-bit S-boxes, SKEW 2011.</li>
+<li>K. Stoffelen, <a href="https://eprint.iacr.org/2016/198">Optimizing S-box Implementations for Several Criteria using SAT Solvers</a>, FSE 2016.</li>
+<li>M. Dansarie, <a href="https://joss.theoj.org/papers/10.21105/joss.02946">sboxgates: A program for finding low gate count implementations of S-boxes</a>, Journal of Open Source Software 6(62), 2946, 2021.</li>
+<li>Y. Sovyn, V. Khoma, I. Opirskyy, V. Kozachok, <a href="https://ceur-ws.org/Vol-3421/paper2.pdf">Minimization of Bitsliced Representation of 4&times;4 S-Boxes based on Ternary Logic Instruction</a>, CPITS 2023, CEUR Workshop Proceedings 3421, pp. 12&ndash;24.</li>
+<li>C. De Canni&egrave;re, Analysis and Design of Symmetric Encryption Algorithms, PhD thesis, K.U.Leuven, 2007.</li>
+<li>A. Biryukov, L. Perrin, A. Udovenko, <a href="https://eprint.iacr.org/2016/071">Reverse-Engineering the S-Box of Streebog, Kuznyechik and STRIBOBr1</a>, EUROCRYPT 2016.</li>
+<li>J. Lloyd, <a href="https://randombit.net/bitbashing/posts/serpent_in_simd.html">Speeding up Serpent: SIMD Edition</a>, 2009.</li>
+<li>A. Abel, J. Reineke, <a href="https://uops.info">uops.info</a>: instruction latency, throughput and port usage tables.</li>
+<li>J. Kivilinna, <a href="https://lists.gnupg.org/pipermail/gcrypt-devel/2026-November/006280.html">[PATCH] serpent-avx512-x86: use depth-optimized vpternlogd S-boxes</a>, gcrypt-devel, November 2026.</li>
+</ul>
+
+<h2>Appendix A: Serpent S-boxes</h2>
+
+<p>Notation: <code>T(a, b, c; imm)</code> is the 3-input function with truth
+table <code>imm</code> (hex), where bit <code>4a + 2b + c</code> of
+<code>imm</code> is the result for inputs <code>a, b, c</code>; this is
+<code>vpternlogd</code> with <code>a</code> as the destination operand.
+<code>^ &amp; |</code> are XOR, AND and OR, and <code>~a &amp; b</code> is
+AND-NOT. Inputs are <code>x0..x3</code> and outputs
+<code>y = (y0, y1, y2, y3)</code>, bit 0 first.</p>
+
+<h3>A.1 Fewest gates</h3>
+
+<p>The minimum gate count of each S-box (section 3.1), with the lowest round
+depth at that count (section 3.3).</p>
+
+<div class="progs">
+<pre><code>S0, 7 gates
+  t1 = T(x0, x2, x3; 96)
+  t2 = T(x0, x1, x3; 8e)
+  t3 = T(x0, x1, x3; b8)
+  t4 = T(x2, t2, t3; 96)
+  t5 = T(t1, t3, t4; 27)
+  t6 = T(t1, t2, t3; c6)
+  t7 = T(t1, t3, t4; 1b)
+  y  = (t7, t5, t6, t4)</code></pre>
+<pre><code>S1, 7 gates
+  t1 = T(x0, x1, x3; d8)
+  t2 = T(x0, x1, x3; 96)
+  t3 = T(x0, x1, x2; 59)
+  t4 = T(t1, t2, t3; 36)
+  t5 = T(t1, t2, t3; 93)
+  t6 = x3 ^ t3
+  t7 = T(t1, t2, t3; 2b)
+  y  = (t7, t4, t6, t5)</code></pre>
+<pre><code>S2, 7 gates
+  t1 = T(x0, x2, x3; 6a)
+  t2 = T(x0, x1, x2; 96)
+  t3 = T(x0, x2, x3; c6)
+  t4 = T(x0, t1, t2; 96)
+  t5 = T(t1, t2, t3; 8e)
+  t6 = T(t1, t2, t3; b4)
+  t7 = T(t2, t3, t6; 8d)
+  y  = (t4, t5, t6, t7)</code></pre>
+<pre><code>S3, 8 gates
+  t1 = T(x0, x1, x3; 1c)
+  t2 = T(x0, x2, x3; 62)
+  t3 = T(x0, x1, x2; 1a)
+  t4 = T(x1, x2, x3; b0)
+  t5 = T(x0, t2, t4; 56)
+  t6 = T(x1, t2, t3; 16)
+  t7 = T(x3, t1, t3; 9a)
+  t8 = T(x3, t1, t2; 96)
+  y  = (t5, t8, t7, t6)</code></pre>
+<pre><code>S4, 7 gates
+  t1 = T(x0, x1, x3; b8)
+  t2 = T(x0, x1, x3; 96)
+  t3 = T(x0, x2, x3; 36)
+  t4 = T(x1, t1, t3; 69)
+  t5 = T(x1, t2, t4; c9)
+  t6 = T(t1, t2, t4; b1)
+  t7 = T(t2, t3, t6; c6)
+  y  = (t4, t7, t6, t5)</code></pre>
+<pre><code>S5, 7 gates
+  t1 = T(x0, x1, x3; 96)
+  t2 = T(x0, x1, x3; e4)
+  t3 = T(x0, x1, x2; 6a)
+  t4 = T(x3, t2, t3; 69)
+  t5 = T(x3, t1, t4; 36)
+  t6 = T(t1, t2, t4; 27)
+  t7 = T(t1, t3, t6; c6)
+  y  = (t4, t5, t6, t7)</code></pre>
+<pre><code>S6, 7 gates
+  t1 = T(x1, x2, x3; 96)
+  t2 = T(x0, x2, t1; 36)
+  t3 = T(x0, x3, t1; 59)
+  t4 = T(x0, x3, t1; 4e)
+  t5 = T(x1, t2, t4; c9)
+  t6 = T(t1, t2, t4; 4b)
+  t7 = T(t4, t5, t6; d2)
+  y  = (t6, t3, t5, t7)</code></pre>
+<pre><code>S7, 8 gates
+  t1 = T(x0, x1, x3; 1a)
+  t2 = T(x1, x2, x3; b6)
+  t3 = T(x1, x2, x3; d2)
+  t4 = T(x0, x3, t3; 70)
+  t5 = T(x0, t2, t3; 39)
+  t6 = T(t1, t3, t5; 39)
+  t7 = T(x2, t1, t6; 36)
+  t8 = T(x2, t2, t4; 46)
+  y  = (t5, t7, t8, t6)</code></pre>
+<pre><code>S0<sup>-1</sup>, 7 gates
+  t1 = T(x0, x1, x3; 68)
+  t2 = T(x0, x1, x2; a9)
+  t3 = T(x0, x1, x3; 4e)
+  t4 = T(x2, t1, t3; 63)
+  t5 = x3 ^ t2
+  t6 = T(t2, t3, t4; 1b)
+  t7 = T(t2, t3, t4; 69)
+  y  = (t4, t6, t5, t7)</code></pre>
+<pre><code>S1<sup>-1</sup>, 7 gates
+  t1 = T(x0, x1, x3; d2)
+  t2 = T(x0, x1, x3; e8)
+  t3 = T(x0, x1, x3; 4e)
+  t4 = x2 ^ t1
+  t5 = T(x2, t2, t3; 9a)
+  t6 = T(t2, t4, t5; 69)
+  t7 = T(t1, t5, t6; 4b)
+  y  = (t6, t5, t7, t4)</code></pre>
+<pre><code>S2<sup>-1</sup>, 7 gates
+  t1 = T(x0, x1, x2; 1e)
+  t2 = T(x1, x2, x3; 39)
+  t3 = T(x1, x3, t1; 6a)
+  t4 = T(x1, x2, x3; 72)
+  t5 = T(x0, t2, t4; 9c)
+  t6 = T(x0, t4, t5; 69)
+  t7 = T(t3, t4, t5; 93)
+  y  = (t3, t6, t5, t7)</code></pre>
+<pre><code>S3<sup>-1</sup>, 8 gates
+  t1 = x1 ^ x2
+  t2 = T(x0, x1, x2; b4)
+  t3 = T(x3, t1, t2; 36)
+  t4 = T(x3, t1, t2; e3)
+  t5 = T(x1, t2, t4; 75)
+  t6 = T(x1, x3, t2; 96)
+  t7 = T(x2, t4, t6; 79)
+  t8 = T(t1, t3, t6; a6)
+  y  = (t3, t5, t8, t7)</code></pre>
+<pre><code>S4<sup>-1</sup>, 7 gates
+  t1 = T(x0, x2, x3; 86)
+  t2 = T(x0, x1, x2; 56)
+  t3 = T(x0, x1, t1; 6a)
+  t4 = T(x0, x3, t3; 78)
+  t5 = T(x3, t2, t4; 96)
+  t6 = T(t2, t3, t4; 87)
+  t7 = T(t4, t5, t6; 4b)
+  y  = (t6, t3, t7, t5)</code></pre>
+<pre><code>S5<sup>-1</sup>, 7 gates
+  t1 = T(x0, x2, x3; c6)
+  t2 = T(x0, x1, x2; d9)
+  t3 = T(x0, x3, t2; 6a)
+  t4 = T(x0, x1, t3; 2d)
+  t5 = T(x1, t1, t4; 96)
+  t6 = T(t1, t3, t4; 4b)
+  t7 = T(t4, t5, t6; d2)
+  y  = (t5, t6, t7, t3)</code></pre>
+<pre><code>S6<sup>-1</sup>, 7 gates
+  t1 = T(x0, x2, x3; a6)
+  t2 = T(x0, x2, x3; b1)
+  t3 = T(x0, x2, x3; 9a)
+  t4 = T(x1, t2, t3; c5)
+  t5 = T(x1, t2, t3; ac)
+  t6 = T(x1, t1, t2; c3)
+  t7 = T(t1, t4, t5; 78)
+  y  = (t4, t6, t7, t5)</code></pre>
+<pre><code>S7<sup>-1</sup>, 8 gates
+  t1 = T(x0, x2, x3; 92)
+  t2 = T(x0, x1, x3; bc)
+  t3 = T(x0, t1, t2; 8e)
+  t4 = t1 ^ t2
+  t5 = T(x1, x2, x3; a4)
+  t6 = T(x0, t1, t5; a9)
+  t7 = T(x2, t2, t5; 69)
+  t8 = T(t3, t6, t7; 87)
+  y  = (t7, t6, t4, t8)</code></pre>
+</div>
+
+<h3>A.2 Depth-optimised</h3>
+
+<p>One or two extra gates where that lowers the round depth (section 3.3).</p>
+
+<div class="progs">
+<pre><code>S0, 8 gates
+  t1 = T(x0, x1, x3; b8)
+  t2 = T(x0, x1, x3; 36)
+  t3 = T(x0, x1, x3; 6c)
+  t4 = T(x0, x2, x3; 96)
+  t5 = x2 ^ t2
+  t6 = T(t1, t2, t4; 6c)
+  t7 = T(t1, t4, t5; 1b)
+  t8 = T(t1, t3, t4; 4d)
+  y  = (t8, t7, t6, t5)</code></pre>
+<pre><code>S1, 7 gates
+  t1 = T(x0, x1, x3; d8)
+  t2 = T(x0, x1, x3; 96)
+  t3 = T(x0, x1, x2; 59)
+  t4 = T(t1, t2, t3; 36)
+  t5 = T(t1, t2, t3; 93)
+  t6 = x3 ^ t3
+  t7 = T(t1, t2, t3; 2b)
+  y  = (t7, t4, t6, t5)</code></pre>
+<pre><code>S2, 7 gates
+  t1 = T(x0, x2, x3; 6a)
+  t2 = T(x0, x1, x2; 96)
+  t3 = T(x0, x2, x3; c6)
+  t4 = T(x0, t1, t2; 96)
+  t5 = T(t1, t2, t3; 8e)
+  t6 = T(t1, t2, t3; b4)
+  t7 = T(t2, t3, t6; 8d)
+  y  = (t4, t5, t6, t7)</code></pre>
+<pre><code>S3, 8 gates
+  t1 = T(x0, x1, x3; 1c)
+  t2 = T(x0, x2, x3; 62)
+  t3 = T(x0, x1, x2; 1a)
+  t4 = T(x1, x2, x3; b0)
+  t5 = T(x0, t2, t4; 56)
+  t6 = T(x1, t2, t3; 16)
+  t7 = T(x3, t1, t3; 9a)
+  t8 = T(x3, t1, t2; 96)
+  y  = (t5, t8, t7, t6)</code></pre>
+<pre><code>S4, 8 gates
+  t1 = T(x0, x2, x3; 36)
+  t2 = T(x0, x1, x3; 96)
+  t3 = T(x0, x2, x3; 93)
+  t4 = T(x0, x1, x3; 2e)
+  t5 = T(t2, t3, t4; 4b)
+  t6 = t3 ^ t4
+  t7 = T(x1, t2, t6; c9)
+  t8 = T(t1, t2, t5; d2)
+  y  = (t6, t8, t5, t7)</code></pre>
+<pre><code>S5, 8 gates
+  t1 = T(x0, x1, x2; 6e)
+  t2 = T(x0, x1, x3; 38)
+  t3 = T(x0, x1, x3; 7e)
+  t4 = T(x0, x2, t3; 69)
+  t5 = T(x3, t1, t3; 87)
+  t6 = T(x3, t2, t5; 4d)
+  t7 = T(x1, t4, t6; 96)
+  t8 = T(x2, x3, t2; a9)
+  y  = (t4, t8, t5, t7)</code></pre>
+<pre><code>S6, 8 gates
+  t1 = T(x0, x1, x3; 16)
+  t2 = T(x0, x1, x3; 62)
+  t3 = T(x0, x1, x3; 2e)
+  t4 = T(x0, x2, x3; 93)
+  t5 = T(x2, t1, t2; a3)
+  t6 = T(x2, t1, t3; c9)
+  t7 = x1 ^ t4
+  t8 = T(t4, t5, t6; 2d)
+  y  = (t5, t7, t6, t8)</code></pre>
+<pre><code>S7, 9 gates
+  t1 = T(x0, x2, x3; 64)
+  t2 = T(x0, x1, x2; 62)
+  t3 = T(x0, x2, x3; d2)
+  t4 = T(x0, x1, x2; 16)
+  t5 = T(x0, t1, t4; 6a)
+  t6 = T(x1, t1, t3; 93)
+  t7 = T(x3, t2, t4; 3a)
+  t8 = T(x3, t2, t4; 26)
+  t9 = T(t3, t6, t8; 59)
+  y  = (t6, t9, t7, t5)</code></pre>
+<pre><code>S0<sup>-1</sup>, 8 gates
+  t1 = T(x0, x1, x3; 4e)
+  t2 = T(x0, x1, x2; a9)
+  t3 = x3 ^ t2
+  t4 = T(x0, x1, x2; 63)
+  t5 = T(x0, x1, x2; 81)
+  t6 = T(x3, t4, t5; c9)
+  t7 = T(t1, t2, t6; 27)
+  t8 = T(t1, t2, t6; 69)
+  y  = (t6, t7, t3, t8)</code></pre>
+<pre><code>S1<sup>-1</sup>, 8 gates
+  t1 = T(x0, x1, x2; 6a)
+  t2 = T(x0, x1, x2; e4)
+  t3 = T(x0, x1, x2; 7c)
+  t4 = T(x3, t1, t3; 69)
+  t5 = T(x0, t2, t4; 8d)
+  t6 = T(x1, t1, t4; c5)
+  t7 = T(x3, t2, t3; 95)
+  t8 = T(x2, t4, t7; 6c)
+  y  = (t7, t5, t8, t6)</code></pre>
+<pre><code>S2<sup>-1</sup>, 8 gates
+  t1 = T(x0, x1, x2; 1e)
+  t2 = T(x1, x3, t1; 6a)
+  t3 = T(x1, x2, x3; ca)
+  t4 = T(x1, x2, x3; 8d)
+  t5 = T(x1, x2, x3; 49)
+  t6 = T(t1, t4, t5; 56)
+  t7 = T(t2, t3, t4; 93)
+  t8 = T(t2, t3, t4; 3a)
+  y  = (t2, t6, t7, t8)</code></pre>
+<pre><code>S3<sup>-1</sup>, 8 gates
+  t1 = x1 ^ x2
+  t2 = T(x0, x1, x2; b4)
+  t3 = T(x3, t1, t2; 36)
+  t4 = T(x3, t1, t2; e3)
+  t5 = T(x1, t2, t4; 75)
+  t6 = T(x1, x3, t2; 96)
+  t7 = T(x2, t4, t6; 79)
+  t8 = T(t1, t3, t6; a6)
+  y  = (t3, t5, t8, t7)</code></pre>
+<pre><code>S4<sup>-1</sup>, 8 gates
+  t1 = T(x0, x2, x3; 26)
+  t2 = T(x0, x1, x3; 6e)
+  t3 = T(x0, x1, x2; 3a)
+  t4 = T(x0, t1, t2; 6c)
+  t5 = T(x0, x1, x2; 96)
+  t6 = T(x2, t2, t3; c9)
+  t7 = T(x3, t3, t5; 65)
+  t8 = T(t1, t3, t7; 69)
+  y  = (t7, t4, t6, t8)</code></pre>
+<pre><code>S5<sup>-1</sup>, 8 gates
+  t1 = T(x0, x1, x2; 5b)
+  t2 = T(x0, x1, x3; 38)
+  t3 = T(x0, x3, t1; c5)
+  t4 = T(x1, x3, t1; ac)
+  t5 = T(x1, x2, t3; 59)
+  t6 = T(x2, t2, t3; 9c)
+  t7 = T(x3, t1, t2; c9)
+  t8 = t2 ^ t4
+  y  = (t8, t7, t6, t5)</code></pre>
+<pre><code>S6<sup>-1</sup>, 9 gates
+  t1 = T(x0, x2, x3; d8)
+  t2 = T(x0, x1, x2; d0)
+  t3 = T(x0, x2, x3; 78)
+  t4 = T(x0, x1, x2; 48)
+  t5 = T(x0, x1, x2; 39)
+  t6 = x3 ^ t5
+  t7 = T(x3, t2, t4; c9)
+  t8 = T(x1, t3, t7; 93)
+  t9 = T(t1, t5, t7; 69)
+  y  = (t7, t6, t8, t9)</code></pre>
+<pre><code>S7<sup>-1</sup>, 9 gates
+  t1 = T(x0, x1, x2; 87)
+  t2 = T(x0, x1, x2; 26)
+  t3 = T(x1, x3, t2; 76)
+  t4 = T(x1, x3, t1; 34)
+  t5 = t2 ^ t4
+  t6 = T(x0, t3, t4; 49)
+  t7 = T(x2, x3, t1; 2e)
+  t8 = T(x2, t1, t3; 2a)
+  t9 = t4 ^ t7
+  y  = (t9, t6, t8, t5)</code></pre>
+</div>
+
+<h3>A.3 Fewest gates, first solution</h3>
+
+<p>The programs the gate-count search returned first, with no depth objective;
+the "fewest gates" baseline of section 3.4.</p>
+
+<div class="progs">
+<pre><code>S0, 7 gates
+  t1 = T(x0, x1, x3; 36)
+  t2 = T(x0, x1, x3; 6c)
+  t3 = x2 ^ t1
+  t4 = T(x0, x1, x3; b8)
+  t5 = T(t2, t3, t4; d1)
+  t6 = T(t2, t3, t4; 47)
+  t7 = T(t1, t5, t6; e1)
+  y  = (t5, t6, t7, t3)</code></pre>
+<pre><code>S1, 7 gates
+  t1 = T(x0, x1, x3; d8)
+  t2 = T(x0, x2, t1; d8)
+  t3 = T(x0, x1, x2; 59)
+  t4 = T(x1, x3, t2; 69)
+  t5 = x3 ^ t3
+  t6 = T(t1, t3, t4; 4e)
+  t7 = T(t1, t3, t4; 69)
+  y  = (t6, t7, t5, t4)</code></pre>
+<pre><code>S2, 7 gates
+  t1 = T(x0, x2, x3; 6a)
+  t2 = T(x0, x1, t1; 2d)
+  t3 = T(x1, x2, t1; 96)
+  t4 = T(x2, t1, t2; b4)
+  t5 = t2 ^ t3
+  t6 = T(t1, t4, t5; e1)
+  t7 = t4 ^ t6
+  y  = (t3, t7, t6, t5)</code></pre>
+<pre><code>S3, 8 gates
+  t1 = T(x1, x2, x3; 79)
+  t2 = T(x1, x2, x3; 63)
+  t3 = T(x0, x1, t2; 29)
+  t4 = T(x0, x3, t2; 9e)
+  t5 = t1 ^ t4
+  t6 = T(t3, t4, t5; 63)
+  t7 = x3 ^ t3
+  t8 = T(t2, t5, t7; 87)
+  y  = (t5, t6, t7, t8)</code></pre>
+<pre><code>S4, 7 gates
+  t1 = T(x0, x2, x3; c6)
+  t2 = T(x0, x1, t1; 4b)
+  t3 = T(x3, t1, t2; 69)
+  t4 = T(x1, t1, t3; 93)
+  t5 = T(x3, t1, t3; c2)
+  t6 = x1 ^ t5
+  t7 = T(t2, t4, t6; 1e)
+  y  = (t4, t6, t7, t3)</code></pre>
+<pre><code>S5, 7 gates
+  t1 = T(x0, x1, x2; a6)
+  t2 = T(x1, x3, t1; 4b)
+  t3 = T(x0, t1, t2; 96)
+  t4 = T(x0, t1, t2; d3)
+  t5 = x3 ^ t4
+  t6 = T(x3, t1, t3; 63)
+  t7 = T(t2, t5, t6; b4)
+  y  = (t6, t3, t7, t5)</code></pre>
+<pre><code>S6, 7 gates
+  t1 = T(x0, x1, x3; 96)
+  t2 = T(x0, x2, x3; 93)
+  t3 = x1 ^ t2
+  t4 = T(x0, x3, t3; e4)
+  t5 = T(t1, t2, t4; 63)
+  t6 = T(t1, t4, t5; b1)
+  t7 = T(t1, t4, t5; 8d)
+  y  = (t7, t3, t6, t5)</code></pre>
+<pre><code>S7, 8 gates
+  t1 = T(x1, x2, x3; a6)
+  t2 = x1 ^ x2
+  t3 = T(x0, t1, t2; 86)
+  t4 = T(x0, t1, t2; 9a)
+  t5 = T(x1, t1, t3; 56)
+  t6 = x2 ^ t3
+  t7 = T(t1, t4, t5; 1d)
+  t8 = T(t1, t4, t5; b4)
+  y  = (t7, t6, t8, t4)</code></pre>
+<pre><code>S0<sup>-1</sup>, 7 gates
+  t1 = T(x0, x1, x2; a9)
+  t2 = T(x0, x1, x3; 4e)
+  t3 = T(x0, x1, x3; 96)
+  t4 = T(t1, t2, t3; 59)
+  t5 = T(t1, t2, t3; 2b)
+  t6 = x3 ^ t1
+  t7 = T(t1, t2, t4; 69)
+  y  = (t7, t5, t6, t4)</code></pre>
+<pre><code>S1<sup>-1</sup>, 7 gates
+  t1 = T(x0, x1, x3; e8)
+  t2 = T(x0, x1, x3; 4e)
+  t3 = T(x0, x1, x3; d2)
+  t4 = x2 ^ t3
+  t5 = T(x2, t1, t2; 9a)
+  t6 = T(t1, t4, t5; 69)
+  t7 = T(t3, t5, t6; 4b)
+  y  = (t6, t5, t7, t4)</code></pre>
+<pre><code>S2<sup>-1</sup>, 7 gates
+  t1 = T(x1, x2, x3; 72)
+  t2 = x0 ^ x3
+  t3 = T(x1, t1, t2; e1)
+  t4 = x2 ^ t3
+  t5 = T(x0, t1, t4; 69)
+  t6 = T(t1, t2, t5; 36)
+  t7 = T(t1, t4, t6; 87)
+  y  = (t6, t5, t4, t7)</code></pre>
+<pre><code>S3<sup>-1</sup>, 8 gates
+  t1 = T(x0, x1, x2; b4)
+  t2 = T(x1, x2, x3; 96)
+  t3 = T(x3, t1, t2; a6)
+  t4 = T(x3, t1, t3; c2)
+  t5 = T(x1, t1, t4; 9a)
+  t6 = x2 ^ t4
+  t7 = T(t1, t2, t5; 78)
+  t8 = T(t2, t5, t7; b4)
+  y  = (t3, t8, t6, t7)</code></pre>
+<pre><code>S4<sup>-1</sup>, 7 gates
+  t1 = T(x0, x1, x2; 56)
+  t2 = T(x0, x3, t1; 46)
+  t3 = x1 ^ t2
+  t4 = T(x0, x3, t3; 78)
+  t5 = T(x3, t1, t4; 96)
+  t6 = T(t1, t3, t4; 87)
+  t7 = T(t4, t5, t6; 4b)
+  y  = (t6, t3, t7, t5)</code></pre>
+<pre><code>S5<sup>-1</sup>, 7 gates
+  t1 = T(x0, x2, x3; c6)
+  t2 = T(x0, x1, t1; d9)
+  t3 = x3 ^ t2
+  t4 = T(x0, x1, t3; 2d)
+  t5 = T(x1, t1, t4; 96)
+  t6 = T(t1, t3, t4; 4b)
+  t7 = T(t4, t5, t6; d2)
+  y  = (t5, t6, t7, t3)</code></pre>
+<pre><code>S6<sup>-1</sup>, 7 gates
+  t1 = T(x0, x2, x3; 59)
+  t2 = T(x0, x2, t1; e4)
+  t3 = T(x0, x1, t2; 1e)
+  t4 = x1 ^ t1
+  t5 = T(x2, t1, t3; 96)
+  t6 = T(x1, t2, t5; 96)
+  t7 = T(t1, t5, t6; 87)
+  y  = (t6, t4, t7, t5)</code></pre>
+<pre><code>S7<sup>-1</sup>, 8 gates
+  t1 = T(x0, x1, x2; 9c)
+  t2 = T(x0, x1, x2; 17)
+  t3 = T(x2, x3, t1; 6b)
+  t4 = T(x3, t2, t3; 87)
+  t5 = x0 ^ t3
+  t6 = T(t1, t4, t5; 9e)
+  t7 = t2 ^ t6
+  t8 = T(t1, t4, t5; 87)
+  y  = (t8, t5, t7, t4)</code></pre>
+</div>
+
+<h2>Appendix B: S-boxes of other ciphers</h2>
+
+<p>4-bit S-boxes of other ciphers, grouped by class, including the 4-bit
+mini-boxes from which the 8-bit S-boxes of Whirlpool, Khazad and CLEFIA are
+built. Each table was checked against an independent implementation, or
+(for CLEFIA) by rebuilding the cipher's 8-bit S-box from its mini-boxes; the
+class minimum is the cheapest ternlog member of the class (section 4).
+Sovyn et al. give heuristic ternlog counts for 225 S-boxes. None of them is
+below the class minimum of its class, and 9 are equal to it.</p>
+
+<table>
+<tr><th class="l">S-boxes</th><th>class</th><th>two-input cost</th><th>class minimum</th></tr>
+<tr><td class="l">SKINNY-64, Noekeon, Piccolo, PRIDE, Pyjamask-128, LBlock S0 (also LAC), LBlock S1, LBlock S2, LBlock S3, LBlock S4, LBlock S5, LBlock S6, LBlock S7, LBlock S8, LBlock S9</td><td>13</td><td>9</td><td>4</td></tr>
+<tr><td class="l">Spongent (Elephant)</td><td>14</td><td>10</td><td>4</td></tr>
+<tr><td class="l">Streebog/Kuznyechik &nu;<sub>1</sub></td><td>269</td><td>9</td><td>4</td></tr>
+<tr><td class="l">QARMA-64 &sigma;<sub>2</sub></td><td>1-8_2</td><td>13+</td><td>5</td></tr>
+<tr><td class="l">KLEIN, QARMA-64 &sigma;<sub>1</sub>, Iceberg S0 (also Puffin), Iceberg S1, Whirlpool R, Khazad P, Khazad Q</td><td>1-8_3</td><td>13+</td><td>5</td></tr>
+<tr><td class="l">Hummingbird-2 S3</td><td>9</td><td>11</td><td>5</td></tr>
+<tr><td class="l">Twofish q0 t2, Hummingbird-2 S4, CLEFIA SS0</td><td>10</td><td>12</td><td>5</td></tr>
+<tr><td class="l">PRESENT (also LED, PHOTON), Midori Sb0 (also CRAFT, MANTIS, WARP), KNOT, RECTANGLE, Luffa, CS-Cipher G</td><td>16</td><td>11</td><td>5</td></tr>
+<tr><td class="l">GIFT</td><td>25</td><td>11</td><td>5</td></tr>
+<tr><td class="l">Streebog/Kuznyechik &sigma;</td><td>40</td><td>13</td><td>5</td></tr>
+<tr><td class="l">Twofish q1 t2</td><td>43</td><td>12</td><td>5</td></tr>
+<tr><td class="l">Twofish q1 t1</td><td>52</td><td>11</td><td>5</td></tr>
+<tr><td class="l">Twofish q1 t0</td><td>56</td><td>12</td><td>5</td></tr>
+<tr><td class="l">Twofish q0 t0</td><td>63</td><td>13</td><td>5</td></tr>
+<tr><td class="l">PRINCE, Midori Sb1, JH S0, JH S1</td><td>1-8_1</td><td>13+</td><td>6</td></tr>
+<tr><td class="l">Hummingbird-2 S2, CLEFIA SS1</td><td>11</td><td>13</td><td>6</td></tr>
+<tr><td class="l">Magma &pi;'<sub>0</sub>, Magma &pi;'<sub>1</sub>, Magma &pi;'<sub>2</sub>, Magma &pi;'<sub>3</sub>, Magma &pi;'<sub>4</sub>, Magma &pi;'<sub>5</sub>, Magma &pi;'<sub>6</sub>, Magma &pi;'<sub>7</sub>, QARMA-64 &sigma;<sub>0</sub>, Hummingbird-2 S1, SC2000, CLEFIA SS2, CLEFIA SS3</td><td>12</td><td>13+</td><td>6</td></tr>
+<tr><td class="l">Lucifer S1</td><td>17</td><td>13+</td><td>6</td></tr>
+<tr><td class="l">Streebog/Kuznyechik &nu;<sub>0</sub></td><td>23-24_1</td><td>13+</td><td>6</td></tr>
+<tr><td class="l">Twofish q0 t1</td><td>39</td><td>13</td><td>6</td></tr>
+<tr><td class="l">Twofish q0 t3</td><td>72</td><td>13</td><td>6</td></tr>
+<tr><td class="l">Twofish q1 t3</td><td>130</td><td>13</td><td>6</td></tr>
+<tr><td class="l">Lucifer S0</td><td>162</td><td>13</td><td>6</td></tr>
+<tr><td class="l">Whirlpool E</td><td>1-8_5</td><td>13+</td><td>7</td></tr>
+<tr><td class="l">GF(2<sup>4</sup>) inversion, MIBS, TWINE, Streebog/Kuznyechik inversion, mCrypton S0, mCrypton S1, mCrypton S2, mCrypton S3</td><td>1-8_6</td><td>13+</td><td>7</td></tr>
+</table>
+
+<p>The lightweight designs concentrate in a few classes: SKINNY-64,
+Noekeon, Piccolo, PRIDE, Pyjamask and all ten LBlock S-boxes use members of
+class 13, the cheapest optimal class, and PRESENT, Midori Sb0, KNOT and
+RECTANGLE use class 16. The class of GF(2<sup>4</sup>) inversion also
+contains MIBS, TWINE and all four mCrypton S-boxes. Inversion is shown for
+the polynomial x<sup>4</sup>&nbsp;+&nbsp;x&nbsp;+&nbsp;1; the other two
+irreducible polynomials (and other bases) give the same class, since
+changing the representation of the field is a linear map. The inversion
+itself needs 7 gates. Whirlpool's mini-box E is in
+class 1-8_5. Class 12, the class of
+Serpent's S3 and S7, contains all eight Magma S-boxes, and Khazad's P and Q,
+Whirlpool's R and Iceberg's S-boxes share class 1-8_3 with KLEIN. The 8-bit S-box of Streebog and Kuznyechik has
+no published design rationale, but Biryukov, Perrin and Udovenko decomposed
+it into 4-bit components; the permutations among them are &nu;<sub>0</sub>,
+&nu;<sub>1</sub>, &sigma; and GF(2<sup>4</sup>) inversion (their
+&phi; is not a permutation). &nu;<sub>1</sub>, which has a probability-1
+differential, is in class 269. The eight 4-bit permutations inside Twofish's
+q<sub>0</sub> and q<sub>1</sub> are in eight different classes;
+only q0 t2 is in an optimal class. The other GOST 28147 parameter sets (56 S-boxes) fall
+into 34 classes, 27 of the S-boxes in optimal classes, with
+class minimums of 4&ndash;6 gates.</p>
+
+<p>DES S-boxes map 6 bits to 4, but each of their four rows is a 4-bit
+permutation. Class of each row, with its class minimum in parentheses:</p>
+
+<table>
+<tr><th class="l"></th><th>row 0</th><th>row 1</th><th>row 2</th><th>row 3</th></tr>
+<tr><td class="l">S1</td><td>207 (5)</td><td>207 (5)</td><td>207 (5)</td><td>148 (4)</td></tr>
+<tr><td class="l">S2</td><td>109 (5)</td><td>153 (5)</td><td>142 (4)</td><td>196 (6)</td></tr>
+<tr><td class="l">S3</td><td>190 (5)</td><td>210 (5)</td><td>142 (4)</td><td>215 (4)</td></tr>
+<tr><td class="l">S4</td><td>196 (6)</td><td>196 (6)</td><td>196 (6)</td><td>196 (6)</td></tr>
+<tr><td class="l">S5</td><td>190 (5)</td><td>170 (5)</td><td>92 (6)</td><td>163 (5)</td></tr>
+<tr><td class="l">S6</td><td>38 (5)</td><td>180 (6)</td><td>195 (6)</td><td>109 (5)</td></tr>
+<tr><td class="l">S7</td><td>210 (5)</td><td>145 (5)</td><td>196 (6)</td><td>218 (4)</td></tr>
+<tr><td class="l">S8</td><td>81 (5)</td><td>238 (5)</td><td>169 (5)</td><td>208 (5)</td></tr>
+</table>
+
+<p>All four rows of S4 are in the same class, which reflects S4's known
+redundancy. These are only the classes of the rows: a bitsliced DES S-box
+computes the 6-bit function as a whole.</p>
+
+<h2>Appendix C: cheapest ternlog member of every class</h2>
+
+<p>Same notation as appendix A, one program per row. The canonical form
+identifies the class: it is the lexicographically smallest member, so the
+class of any 4-bit permutation can be looked up by computing its canonical
+form. The member column is the S-box the program computes; both are given as
+<code>S(0)..S(15)</code> in hex. Class numbers follow
+Ullrich et al. Their numbering cannot tell apart classes with identical
+differential and linear histograms, so the 30 classes they did not find are
+labelled by range and an arbitrary index: 1-8_3 is the third of classes
+1&ndash;8.</p>
+
+<div class="wide">
+<table>
+<tr><th>class</th><th>canonical form</th><th>2-input cost</th><th>gates</th><th>member</th><th class="l">program</th></tr>
+<tr><td>1-8_1</td><td><code>0123468b59ceda7f</code></td><td>13+</td><td>6</td><td><code>019cf28ae65d7b43</code></td><td class="prog">t1=T(x0,x1,x2;e6); t2=T(x0,x3,t1;9a); t3=T(x2,x3,t1;a4); t4=T(x0,t1,t3;68); t5=T(x0,x3,t4;ae); t6=T(x1,x3,t4;b6); y = (t2, t3, t5, t6)</td></tr>
+<tr><td>1-8_2</td><td><code>0123468b5c9de7af</code></td><td>13+</td><td>5</td><td><code>0819ef2bda653c74</code></td><td class="prog">t1=T(x0,x2,x3;4a); t2=T(x1,x2,t1;9a); t3=T(x2,x3,t2;b4); t4=T(x1,x3,t3;c6); t5=T(x0,x1,t4;72); y = (t2, t3, t4, t5)</td></tr>
+<tr><td>1-8_3</td><td><code>0123468b5c9dea7f</code></td><td>13+</td><td>5</td><td><code>0132ce564abd879f</code></td><td class="prog">t1=T(x1,x2,x3;a6); t2=T(x0,x1,t1;9c); t3=T(x0,x2,t2;d2); t4=T(x2,x3,t3;b4); t5=T(x1,x3,t4;c6); y = (t2, t3, t4, t5)</td></tr>
+<tr><td>1-8_4</td><td><code>0123468b5cd79fae</code></td><td>13+</td><td>6</td><td><code>0fa489e13725bdc6</code></td><td class="prog">t1=T(x0,x1,x2;94); t2=T(x1,x3,t1;9e); t3=T(x0,x1,t2;72); t4=T(x0,t1,t2;8e); t5=T(x0,x3,t2;e6); t6=T(x2,x3,t1;52); y = (t3, t4, t5, t6)</td></tr>
+<tr><td>1-8_5</td><td><code>0123468b5cd7af9e</code></td><td>13+</td><td>7</td><td><code>0368719b452dcfea</code></td><td class="prog">t1=T(x0,x1,x3;6e); t2=T(x0,x2,x3;94); t3=T(x0,x1,t2;7a); t4=T(x1,t1,t2;6a); t5=T(x2,t1,t2;24); t6=T(x3,t4,t5;78); t7=T(t1,t5,t6;36); y = (t3, t4, t6, t7)</td></tr>
+<tr><td>1-8_6</td><td><code>0123468b5cd7f9ea</code></td><td>13+</td><td>7</td><td><code>0e671cfb392a85d4</code></td><td class="prog">t1=T(x0,x1,x3;92); t2=T(x0,x2,t1;56); t3=T(x1,x2,t1;3e); t4=T(x2,x3,t3;1a); t5=T(x3,t2,t3;56); t6=T(x0,t2,t5;6a); t7=T(t1,t2,t3;24); y = (t2, t4, t6, t7)</td></tr>
+<tr><td>1-8_7</td><td><code>0123468c59bdea7f</code></td><td>13+</td><td>6</td><td><code>01a9276843dfec5b</code></td><td class="prog">t1=T(x0,x1,x3;68); t2=T(x0,x2,t1;7a); t3=T(x1,x2,t1;56); t4=T(x1,x2,t2;34); t5=T(x3,t3,t4;b4); t6=T(x2,t4,t5;9c); y = (t2, t3, t5, t6)</td></tr>
+<tr><td>1-8_8</td><td><code>0123468c59dfa7be</code></td><td>13+</td><td>6</td><td><code>03a587b2169d4ecf</code></td><td class="prog">t1=T(x0,x1,x3;9e); t2=T(x2,x3,t1;d6); t3=T(x0,t1,t2;d4); t4=T(x0,x2,t2;e6); t5=T(x0,x3,t2;d8); t6=T(x1,x2,t1;a4); y = (t3, t4, t5, t6)</td></tr>
+<tr><td>9</td><td><code>0123468b59cf7dae</code></td><td>11</td><td>5</td><td><code>05cd6129a7fe8b34</code></td><td class="prog">t1=T(x0,x1,x3;78); t2=T(x2,x3,t1;9c); t3=T(x1,x3,t2;b4); t4=T(x2,t1,t3;1e); t5=T(t2,t3,t4;9c); y = (t1, t2, t4, t5)</td></tr>
+<tr><td>10</td><td><code>0123468a5bcf7d9e</code></td><td>12</td><td>5</td><td><code>082da6fc195e7b34</code></td><td class="prog">t1=T(x0,x2,x3;b4); t2=T(x1,x3,t1;6c); t3=T(x1,x2,t2;9c); t4=T(x1,t1,t3;d2); t5=T(x2,t1,t3;9c); y = (t2, t3, t4, t5)</td></tr>
+<tr><td>11</td><td><code>0123468c59bde7af</code></td><td>13</td><td>6</td><td><code>0b7d6f8a932145ec</code></td><td class="prog">t1=T(x1,x2,x3;d2); t2=T(x0,x2,t1;d6); t3=T(x0,t1,t2;68); t4=x3^t2; t5=T(x1,x2,x3;9c); t6=T(t1,t3,t4;78); y = (t3, t4, t5, t6)</td></tr>
+<tr><td>12</td><td><code>0123468b59ced7af</code></td><td>13+</td><td>6</td><td><code>0eb83c42df9157a6</code></td><td class="prog">t1=T(x1,x2,x3;94); t2=T(x0,x3,t1;46); t3=T(x0,x1,x3;7a); t4=T(x0,t1,t3;6c); t5=T(x1,x2,t3;4a); t6=T(x2,t1,t3;8e); y = (t2, t4, t5, t6)</td></tr>
+<tr><td>13</td><td><code>0123468a5bcfde79</code></td><td>9</td><td>4</td><td><code>07ce5adf4182b639</code></td><td class="prog">t1=T(x0,x1,x2;9a); t2=T(x0,x3,t1;78); t3=T(x1,x3,t1;36); t4=T(x1,t2,t3;b4); y = (t1, t2, t3, t4)</td></tr>
+<tr><td>14</td><td><code>0123468a5bcf7e9d</code></td><td>10</td><td>4</td><td><code>0987b216dc34fe5a</code></td><td class="prog">t1=T(x0,x2,x3;1e); t2=T(x1,x2,t1;6c); t3=T(x1,x3,t2;6c); t4=T(x1,t1,t3;1e); y = (t1, t2, t3, t4)</td></tr>
+<tr><td>15</td><td><code>0123468a5bcf79de</code></td><td>10</td><td>4</td><td><code>01ba39ce6574fd28</code></td><td class="prog">t1=T(x0,x1,x2;36); t2=T(x0,x3,t1;1e); t3=T(x2,x3,t1;9c); t4=T(x2,t2,t3;b4); y = (t1, t2, t3, t4)</td></tr>
+<tr><td>16</td><td><code>0123468a5bcfed97</code></td><td>11</td><td>5</td><td><code>048c579bd3e26a1f</code></td><td class="prog">t1=T(x1,x2,x3;c6); t2=T(x0,x3,t1;94); t3=T(x0,x3,t1;e4); t4=T(x1,t1,t2;a6); t5=T(x1,x3,t2;b4); y = (t1, t3, t4, t5)</td></tr>
+<tr><td>17</td><td><code>0123458a6cbde97f</code></td><td>13+</td><td>6</td><td><code>013275dc96f8a4be</code></td><td class="prog">t1=T(x0,x2,x3;a6); t2=T(x0,x1,t1;1e); t3=T(x2,t1,t2;64); t4=T(x1,x2,t3;96); t5=T(x2,t1,t4;d8); t6=T(x1,x3,t5;e4); y = (t2, t4, t5, t6)</td></tr>
+<tr><td>18</td><td><code>0123458a6ce9bdf7</code></td><td>12</td><td>5</td><td><code>013c4da96782ef5b</code></td><td class="prog">t1=T(x0,x2,x3;c6); t2=T(x0,x1,t1;b4); t3=T(x0,x1,x3;a6); t4=T(x1,t1,t3;1e); t5=T(t1,t2,t4;d2); y = (t2, t3, t4, t5)</td></tr>
+<tr><td>19</td><td><code>0123458a6bcf7d9e</code></td><td>12</td><td>5</td><td><code>04132ef5ca9d7b68</code></td><td class="prog">t1=T(x1,x2,x3;78); t2=T(x0,x3,t1;94); t3=T(x0,x2,t2;9c); t4=T(x2,t1,t2;6a); t5=T(x3,t3,t4;78); y = (t1, t3, t4, t5)</td></tr>
+<tr><td>20</td><td><code>0123458a6cbde79f</code></td><td>12</td><td>5</td><td><code>018b2dc5f69a43e7</code></td><td class="prog">t1=T(x0,x2,x3;d2); t2=T(x1,x2,t1;24); t3=x3^t2; t4=T(x1,x2,t3;c6); t5=T(x1,t1,t4;78); y = (t1, t3, t4, t5)</td></tr>
+<tr><td>21</td><td><code>0123458a6bcf9d7e</code></td><td>13</td><td>6</td><td><code>051d89ea674f23bc</code></td><td class="prog">t1=T(x0,x2,x3;36); t2=T(x0,x1,t1;b4); t3=T(x1,x3,t2;9c); t4=T(x1,x3,t2;4e); t5=T(x1,t1,t4;e8); t6=T(t1,t3,t4;56); y = (t2, t3, t5, t6)</td></tr>
+<tr><td>22</td><td><code>0123458a6bced79f</code></td><td>13+</td><td>5</td><td><code>02ad78136c4fb95e</code></td><td class="prog">t1=T(x1,x2,x3;b4); t2=T(x0,x2,t1;6c); t3=T(x0,x3,t1;96); t4=T(x3,t1,t2;d8); t5=T(x0,t3,t4;b4); y = (t2, t3, t4, t5)</td></tr>
+<tr><td>23-24_1</td><td><code>0123458a6c7fdb9e</code></td><td>13+</td><td>6</td><td><code>042631aefc985db7</code></td><td class="prog">t1=T(x1,x2,x3;26); t2=T(x0,x3,t1;6e); t3=T(x0,x1,t1;46); t4=T(x0,x1,x3;92); t5=T(x0,t1,t4;7a); t6=T(x2,t1,t4;1c); y = (t2, t3, t5, t6)</td></tr>
+<tr><td>23-24_2</td><td><code>0123458a6c7feb9d</code></td><td>13+</td><td>6</td><td><code>0c84532a9dfe16b7</code></td><td class="prog">t1=T(x1,x2,x3;2c); t2=T(x0,x3,t1;6e); t3=T(x0,x2,t1;e6); t4=T(x0,x2,x3;b6); t5=T(x0,t1,t4;a8); t6=T(x1,t1,t4;92); y = (t2, t3, t5, t6)</td></tr>
+<tr><td>25</td><td><code>0123458a6c9dbf7e</code></td><td>11</td><td>5</td><td><code>068e59c24a73d1fb</code></td><td class="prog">t1=T(x1,x2,x3;ac); t2=T(x0,x1,t1;d8); t3=T(x0,x2,x3;1e); t4=T(x2,t2,t3;d2); t5=T(x1,x3,t4;96); y = (t1, t2, t3, t5)</td></tr>
+<tr><td>26</td><td><code>0123458a6cbf7e9d</code></td><td>11</td><td>5</td><td><code>0b8f9e74d21a563c</code></td><td class="prog">t1=T(x0,x2,x3;1e); t2=T(x0,x1,x2;78); t3=T(x1,x2,x3;96); t4=T(x2,t1,t3;78); t5=T(t2,t3,t4;9c); y = (t1, t2, t4, t5)</td></tr>
+<tr><td>27</td><td><code>0123458a6bcf97de</code></td><td>12</td><td>5</td><td><code>0f152b39ca8d6e47</code></td><td class="prog">t1=T(x0,x1,x3;d4); t2=T(x0,x1,x3;78); t3=T(x1,x2,t2;4e); t4=T(x2,x3,t2;c6); t5=T(t2,t3,t4;d2); y = (t1, t3, t4, t5)</td></tr>
+<tr><td>28</td><td><code>0123458a6cbfe7d9</code></td><td>12</td><td>5</td><td><code>0384fdb69c17ea25</code></td><td class="prog">t1=T(x0,x2,x3;a6); t2=T(x0,x1,t1;9a); t3=T(x0,x2,t2;6c); t4=T(x0,x1,t3;d2); t5=T(x1,x3,t4;1e); y = (t2, t3, t4, t5)</td></tr>
+<tr><td>29</td><td><code>0123458a6bcfde97</code></td><td>12</td><td>5</td><td><code>028f4ce9da1b3657</code></td><td class="prog">t1=T(x0,x1,x3;56); t2=T(x0,x1,t1;c6); t3=T(x0,x2,t1;78); t4=T(x2,t1,t2;78); t5=T(t1,t3,t4;b4); y = (t2, t3, t4, t5)</td></tr>
+<tr><td>30</td><td><code>0123458a69ceb7fd</code></td><td>11</td><td>5</td><td><code>0ab7f2c3e891d465</code></td><td class="prog">t1=T(x0,x1,x2;c6); t2=T(x0,x2,t1;1e); t3=T(x0,x3,t1;36); t4=T(x2,t2,t3;d2); t5=T(x3,t2,t3;6c); y = (t1, t3, t4, t5)</td></tr>
+<tr><td>31</td><td><code>0123458a6c7db9fe</code></td><td>11</td><td>5</td><td><code>026c7e39f5a84db1</code></td><td class="prog">t1=T(x0,x2,x3;6a); t2=T(x1,x2,t1;c6); t3=T(x0,x1,t2;1e); t4=T(x1,x2,x3;1e); t5=T(t1,t3,t4;d2); y = (t2, t3, t4, t5)</td></tr>
+<tr><td>32</td><td><code>012345896aceb7fd</code></td><td>9</td><td>4</td><td><code>08fdb94c7135e2a6</code></td><td class="prog">t1=T(x1,x2,x3;36); t2=T(x0,x3,t1;4e); t3=T(x0,x1,x3;c6); t4=T(x0,x3,t1;36); y = (t1, t2, t3, t4)</td></tr>
+<tr><td>33</td><td><code>0123458a67ceb9fd</code></td><td>9</td><td>4</td><td><code>08193f5d6ae24cb7</code></td><td class="prog">t1=T(x1,x2,x3;d4); t2=T(x1,x2,x3;a6); t3=T(x0,x2,t2;c6); t4=T(x0,x1,t2;78); y = (t1, t2, t3, t4)</td></tr>
+<tr><td>34-36_1</td><td><code>0123467859cfbead</code></td><td>13+</td><td>6</td><td><code>021f8b7ae95346dc</code></td><td class="prog">t1=T(x1,x2,x3;c6); t2=T(x0,x1,t1;6c); t3=T(x1,x3,t2;6c); t4=T(x0,t1,t3;78); t5=T(t2,t3,t4;9c); t6=T(x3,t1,t5;c6); y = (t2, t4, t5, t6)</td></tr>
+<tr><td>34-36_2</td><td><code>0123467859cfebda</code></td><td>13+</td><td>6</td><td><code>06b982ed7541c3af</code></td><td class="prog">t1=T(x0,x1,x3;16); t2=T(x0,x2,t1;52); t3=T(x2,x3,t1;6a); t4=T(x1,x2,t3;38); t5=T(x0,t1,t4;56); t6=T(x2,x3,t4;52); y = (t2, t3, t5, t6)</td></tr>
+<tr><td>34-36_3</td><td><code>0123468b5c9dafe7</code></td><td>13+</td><td>5</td><td><code>04f795c832e1bad6</code></td><td class="prog">t1=T(x1,x2,x3;9e); t2=T(x0,x3,t1;6a); t3=T(x1,x3,t2;6c); t4=T(x0,x1,t3;9c); t5=T(x0,x2,t4;4e); y = (t2, t3, t4, t5)</td></tr>
+<tr><td>37</td><td><code>0123467859cfeadb</code></td><td>11</td><td>5</td><td><code>0d25fe74ab69c138</code></td><td class="prog">t1=T(x1,x2,x3;c6); t2=T(x0,x2,t1;78); t3=T(x1,t1,t2;9c); t4=T(x3,t1,t2;1e); t5=T(x1,t3,t4;1e); y = (t2, t3, t4, t5)</td></tr>
+<tr><td>38</td><td><code>0123468a59cfde7b</code></td><td>12</td><td>5</td><td><code>0da3fec4672b8519</code></td><td class="prog">t1=T(x0,x1,x3;a6); t2=T(x0,x2,t1;b4); t3=T(x1,x2,t1;36); t4=T(x1,t2,t3;1e); t5=T(x1,t1,t4;c6); y = (t2, t3, t4, t5)</td></tr>
+<tr><td>39</td><td><code>0123458a69c7bfde</code></td><td>13</td><td>6</td><td><code>02459bae7fc6318d</code></td><td class="prog">t1=T(x0,x2,x3;64); t2=T(x0,x1,x3;e2); t3=T(x1,t1,t2;2e); t4=T(x0,t1,t3;d6); t5=T(x1,x2,t2;b2); t6=T(x1,x3,t1;6a); y = (t3, t4, t5, t6)</td></tr>
+<tr><td>40</td><td><code>0123458a69cf7ebd</code></td><td>13</td><td>5</td><td><code>0e8d95123fac7b64</code></td><td class="prog">t1=T(x0,x1,x2;6a); t2=T(x1,x3,t1;2e); t3=T(x0,x3,t2;9c); t4=T(x0,x2,t3;78); t5=T(x1,x2,t4;36); y = (t2, t3, t4, t5)</td></tr>
+<tr><td>41-42_1</td><td><code>0123458a6bced97f</code></td><td>13+</td><td>6</td><td><code>0c3df485791b2ea6</code></td><td class="prog">t1=T(x0,x1,x3;d2); t2=T(x0,x2,x3;26); t3=T(x1,x3,t2;9a); t4=T(x3,t1,t3;d2); t5=T(x0,t2,t4;38); t6=T(x0,x2,t1;74); y = (t3, t4, t5, t6)</td></tr>
+<tr><td>41-42_2</td><td><code>0123458a6c9d7feb</code></td><td>13+</td><td>6</td><td><code>02a8137d45b6cfe9</code></td><td class="prog">t1=T(x0,x2,x3;d8); t2=T(x1,x2,x3;ec); t3=T(x0,t1,t2;92); t4=T(x0,x1,t1;6c); t5=T(x1,x3,t3;6c); t6=T(x1,t1,t5;d8); y = (t3, t4, t5, t6)</td></tr>
+<tr><td>43</td><td><code>0123458a6c9dbfe7</code></td><td>12</td><td>5</td><td><code>0a1b654739ec2df8</code></td><td class="prog">t1=T(x1,x2,x3;5e); t2=T(x0,x2,t1;a6); t3=T(x0,x1,t1;96); t4=T(x2,x3,t2;b4); t5=T(x0,x3,t4;d8); y = (t2, t3, t4, t5)</td></tr>
+<tr><td>44</td><td><code>0123458a6ceb7fd9</code></td><td>12</td><td>5</td><td><code>0a9765b4128edfc3</code></td><td class="prog">t1=T(x0,x1,x3;b6); t2=T(x0,x2,t1;9a); t3=T(x0,x2,x3;b4); t4=T(x1,x2,t3;6c); t5=T(x3,t1,t4;b4); y = (t2, t3, t4, t5)</td></tr>
+<tr><td>45</td><td><code>0123458a6bc7de9f</code></td><td>12</td><td>6</td><td><code>0645a8bf9d2ec137</code></td><td class="prog">t1=T(x0,x1,x2;56); t2=T(x0,x3,t1;9e); t3=T(x1,x2,t2;d6); t4=T(x1,x3,t1;d2); t5=T(x0,t1,t4;e4); t6=T(x0,x1,t2;a6); y = (t3, t4, t5, t6)</td></tr>
+<tr><td>46</td><td><code>0123458a69bc7fde</code></td><td>13</td><td>6</td><td><code>02efb7386c1da495</code></td><td class="prog">t1=T(x0,x1,x3;b4); t2=T(x0,x2,t1;c6); t3=T(x1,x3,t2;d2); t4=T(x3,t1,t3;1e); t5=T(t1,t2,t4;d2); t6=T(x0,t2,t5;6c); y = (t3, t4, t5, t6)</td></tr>
+<tr><td>47-50_1</td><td><code>0123458a69cebfd7</code></td><td>13+</td><td>6</td><td><code>0f54b8dc19372ea6</code></td><td class="prog">t1=T(x1,x2,x3;dc); t2=T(x0,x3,t1;56); t3=T(x1,x3,t2;c6); t4=T(x0,x1,t3;e4); t5=T(x1,t2,t3;6c); t6=T(x0,x2,t5;68); y = (t2, t3, t4, t6)</td></tr>
+<tr><td>47-50_2</td><td><code>0123458a69cefb7d</code></td><td>13+</td><td>6</td><td><code>08729a61ebf35d4c</code></td><td class="prog">t1=T(x1,x2,x3;9a); t2=T(x0,x2,t1;5c); t3=T(x0,x1,t2;96); t4=T(x2,t1,t3;1e); t5=T(x0,x3,t4;4e); t6=T(x1,x3,t2;46); y = (t3, t4, t5, t6)</td></tr>
+<tr><td>47-50_3</td><td><code>0123458a69cfd7be</code></td><td>13+</td><td>6</td><td><code>021364de5bca7f89</code></td><td class="prog">t1=T(x0,x1,x2;bc); t2=T(x0,x3,t1;96); t3=T(x0,x1,t2;6c); t4=T(x0,x2,t3;b4); t5=T(x2,x3,t4;b4); t6=T(x3,t3,t5;d8); y = (t2, t4, t5, t6)</td></tr>
+<tr><td>47-50_4</td><td><code>0123458a69cfe7bd</code></td><td>13+</td><td>6</td><td><code>0981b7ea6d25cf34</code></td><td class="prog">t1=T(x0,x1,x3;36); t2=T(x0,x2,t1;b4); t3=T(x2,x3,t2;b4); t4=T(x3,t1,t3;d8); t5=T(t2,t3,t4;e6); t6=T(x3,t1,t5;86); y = (t2, t3, t4, t6)</td></tr>
+<tr><td>51</td><td><code>0123458a6c7dbef9</code></td><td>11</td><td>5</td><td><code>0afd3689ecb17425</code></td><td class="prog">t1=T(x0,x1,x2;c6); t2=T(x0,x3,t1;1e); t3=T(x2,x3,t1;7c); t4=T(x1,t1,t3;46); t5=T(x2,t2,t4;1e); y = (t1, t2, t4, t5)</td></tr>
+<tr><td>52</td><td><code>0123458a6c9feb7d</code></td><td>11</td><td>5</td><td><code>0cd162735a49fe8b</code></td><td class="prog">t1=T(x0,x1,x3;c6); t2=T(x0,x3,t1;b4); t3=T(x0,x2,t2;d4); t4=T(x2,t1,t2;56); t5=T(x2,x3,t4;c6); y = (t1, t3, t4, t5)</td></tr>
+<tr><td>53</td><td><code>0123458a6b7c9efd</code></td><td>12</td><td>5</td><td><code>063dc25f8b9a417e</code></td><td class="prog">t1=T(x0,x1,x3;6c); t2=T(x2,x3,t1;6c); t3=T(x0,t1,t2;b4); t4=T(x0,x2,t2;9c); t5=T(t2,t3,t4;d2); y = (t1, t3, t4, t5)</td></tr>
+<tr><td>54</td><td><code>012345786acf9bed</code></td><td>12</td><td>5</td><td><code>0c26d9be3f5784a1</code></td><td class="prog">t1=T(x0,x1,x2;6a); t2=T(x2,x3,t1;6c); t3=T(x1,t1,t2;d2); t4=T(x0,t2,t3;b4); t5=T(x0,t1,t4;6c); y = (t2, t3, t4, t5)</td></tr>
+<tr><td>55</td><td><code>012345786acfed9b</code></td><td>12</td><td>5</td><td><code>06e94acf57d813b2</code></td><td class="prog">t1=T(x0,x1,x3;6a); t2=T(x2,x3,t1;78); t3=T(x0,x1,t2;b4); t4=T(t1,t2,t3;c6); t5=T(x1,t2,t4;b4); y = (t1, t3, t4, t5)</td></tr>
+<tr><td>56</td><td><code>0123458a6b9cedf7</code></td><td>12</td><td>5</td><td><code>08d7312a95c6fbe4</code></td><td class="prog">t1=T(x1,x2,x3;1e); t2=T(x0,x3,t1;6c); t3=T(x0,x2,t2;6c); t4=T(t1,t2,t3;9c); t5=T(x0,t2,t4;1e); y = (t1, t3, t4, t5)</td></tr>
+<tr><td>57</td><td><code>0123458a6bcf7e9d</code></td><td>12</td><td>5</td><td><code>018af6b723e54dc9</code></td><td class="prog">t1=T(x0,x1,x2;6a); t2=T(x0,x3,t1;d2); t3=T(x2,x3,t1;36); t4=T(x1,t1,t3;6c); t5=T(x1,t2,t4;78); y = (t2, t3, t4, t5)</td></tr>
+<tr><td>58</td><td><code>0123458a6c9fdb7e</code></td><td>12</td><td>5</td><td><code>042a1b3d7fe6c958</code></td><td class="prog">t1=T(x0,x1,x2;c6); t2=T(x2,x3,t1;74); t3=T(x2,x3,t1;1e); t4=T(x0,x3,t3;9c); t5=T(x0,t2,t4;d2); y = (t2, t3, t4, t5)</td></tr>
+<tr><td>59</td><td><code>0123458a6cb9f7ed</code></td><td>12</td><td>5</td><td><code>08b72691c4f5d3ea</code></td><td class="prog">t1=T(x1,x2,x3;78); t2=T(x0,x3,t1;84); t3=T(x2,t1,t2;b4); t4=T(x0,x3,t3;6c); t5=T(x0,t1,t4;1e); y = (t1, t3, t4, t5)</td></tr>
+<tr><td>60</td><td><code>0123458a6bcfd9e7</code></td><td>12</td><td>5</td><td><code>0fba9c58e7436d21</code></td><td class="prog">t1=T(x1,x2,x3;56); t2=T(x0,x3,t1;d2); t3=T(x2,t1,t2;1e); t4=T(x0,x1,t3;36); t5=T(t1,t2,t4;78); y = (t2, t3, t4, t5)</td></tr>
+<tr><td>61</td><td><code>0123458a69cfdeb7</code></td><td>12</td><td>6</td><td><code>0c2ea413f9d7b586</code></td><td class="prog">t1=T(x1,x2,x3;6a); t2=T(x0,x2,t1;c2); t3=T(x1,x2,t2;96); t4=T(x1,t1,t2;e8); t5=T(x0,x3,t4;98); t6=T(x0,x2,t4;16); y = (t1, t3, t5, t6)</td></tr>
+<tr><td>62</td><td><code>0123458a69cfb7de</code></td><td>12</td><td>6</td><td><code>0462ec7591f3a8db</code></td><td class="prog">t1=T(x1,x2,x3;e2); t2=T(x1,x2,x3;b0); t3=T(x0,x2,t2;a6); t4=T(x0,x1,t3;92); t5=T(x1,x3,t4;52); t6=T(x2,x3,t4;e4); y = (t1, t3, t5, t6)</td></tr>
+<tr><td>63</td><td><code>0123458a6c7fb9de</code></td><td>13</td><td>5</td><td><code>018be7a9c36d52f4</code></td><td class="prog">t1=T(x0,x1,x3;98); t2=T(x0,x2,x3;78); t3=T(x2,t1,t2;96); t4=T(x1,x3,t3;c6); t5=T(x1,t2,t4;d2); y = (t2, t3, t4, t5)</td></tr>
+<tr><td>64</td><td><code>0123458a69bc7efd</code></td><td>13</td><td>6</td><td><code>08691b3fc54de72a</code></td><td class="prog">t1=T(x0,x2,x3;36); t2=T(x1,x2,x3;b2); t3=T(x0,t1,t2;94); t4=T(x1,x2,t1;d4); t5=T(x1,x3,t1;9c); t6=T(x0,x1,t5;d2); y = (t3, t4, t5, t6)</td></tr>
+<tr><td>65</td><td><code>0123458a6bc9de7f</code></td><td>13</td><td>6</td><td><code>05a87462fcb93ed1</code></td><td class="prog">t1=T(x1,x2,x3;5e); t2=T(x0,x1,t1;56); t3=T(x1,x2,x3;36); t4=T(x0,t1,t3;4e); t5=T(x0,x1,t3;36); t6=T(x3,t3,t5;e4); y = (t2, t4, t5, t6)</td></tr>
+<tr><td>66</td><td><code>0123458a6bcfd79e</code></td><td>13</td><td>6</td><td><code>0e9b4682ac5d13f7</code></td><td class="prog">t1=T(x1,x2,x3;b8); t2=T(x0,x2,t1;74); t3=T(x0,x1,x2;a6); t4=T(x0,x3,t3;b4); t5=T(x1,x3,t2;ca); t6=T(x3,t2,t3;56); y = (t1, t4, t5, t6)</td></tr>
+<tr><td>67</td><td><code>0123458a6b7cedf9</code></td><td>13</td><td>6</td><td><code>038942571ebcdfa6</code></td><td class="prog">t1=T(x1,x2,x3;6a); t2=T(x0,x2,t1;9a); t3=T(x0,x3,t1;9c); t4=T(x0,x1,t3;68); t5=T(x2,t2,t3;d2); t6=T(x1,t3,t5;d8); y = (t2, t4, t5, t6)</td></tr>
+<tr><td>68</td><td><code>0123458a6c7fbe9d</code></td><td>13</td><td>6</td><td><code>0589c7d3abfe6421</code></td><td class="prog">t1=T(x0,x2,x3;26); t2=T(x0,x1,t1;98); t3=T(x0,x3,t2;7a); t4=T(x0,x2,x3;6a); t5=T(x1,x2,t2;ae); t6=T(x1,x2,t1;ba); y = (t3, t4, t5, t6)</td></tr>
+<tr><td>69</td><td><code>0123457869cebfda</code></td><td>13</td><td>6</td><td><code>0da9c4f82567e1b3</code></td><td class="prog">t1=T(x0,x1,x3;5c); t2=T(x0,x2,t1;78); t3=T(x0,x1,x3;8e); t4=T(x0,x2,x3;76); t5=T(x1,t3,t4;86); t6=T(t1,t2,t5;d2); y = (t2, t3, t5, t6)</td></tr>
+<tr><td>70</td><td><code>0123458a6b7c9fde</code></td><td>13</td><td>5</td><td><code>0ce23865bd9f41a7</code></td><td class="prog">t1=T(x0,x1,x3;b4); t2=T(x2,x3,t1;9c); t3=T(x1,t1,t2;d2); t4=T(x2,t1,t3;9c); t5=T(x2,t2,t4;1e); y = (t2, t3, t4, t5)</td></tr>
+<tr><td>71</td><td><code>0123458a6c7dbfe9</code></td><td>13</td><td>5</td><td><code>0b891ad46ec2f735</code></td><td class="prog">t1=T(x0,x2,x3;9c); t2=T(x0,x1,t1;b4); t3=T(x1,x3,t2;4e); t4=T(x1,x3,t2;9c); t5=T(t1,t2,t4;6c); y = (t1, t3, t4, t5)</td></tr>
+<tr><td>72</td><td><code>0123458a6c7ebdf9</code></td><td>13</td><td>6</td><td><code>08d4c2a17e95f6b3</code></td><td class="prog">t1=T(x0,x2,x3;b4); t2=T(x1,x3,t1;1e); t3=T(x1,x3,t1;d4); t4=T(x2,x3,t2;d8); t5=T(x0,t2,t4;9c); t6=T(x0,x1,x2;1e); y = (t3, t4, t5, t6)</td></tr>
+<tr><td>73</td><td><code>0123458a6c7ebfd9</code></td><td>13</td><td>6</td><td><code>0ca456b187293fde</code></td><td class="prog">t1=T(x1,x2,x3;56); t2=T(x0,x1,t1;6c); t3=T(x0,x2,t2;6c); t4=T(t1,t2,t3;c6); t5=T(x0,t3,t4;b4); t6=T(x0,t1,t5;36); y = (t3, t4, t5, t6)</td></tr>
+<tr><td>74-76_1</td><td><code>0123458a69ced7fb</code></td><td>13+</td><td>6</td><td><code>0246df53ac791e8b</code></td><td class="prog">t1=T(x0,x1,x2;6c); t2=T(x2,x3,t1;78); t3=T(x1,x3,t2;c6); t4=T(x0,x2,t3;d2); t5=T(t1,t3,t4;b4); t6=T(x1,t3,t5;4c); y = (t2, t4, t5, t6)</td></tr>
+<tr><td>74-76_2</td><td><code>0123458a6b7cdfe9</code></td><td>13+</td><td>6</td><td><code>049bf5e6372c1d8a</code></td><td class="prog">t1=T(x0,x2,x3;36); t2=T(x1,x2,x3;1e); t3=T(x0,t1,t2;9c); t4=T(x0,x2,x3;6a); t5=T(x0,t3,t4;b4); t6=T(t2,t3,t4;56); y = (t2, t3, t5, t6)</td></tr>
+<tr><td>74-76_3</td><td><code>0123458a6c7fbd9e</code></td><td>13+</td><td>6</td><td><code>09f234a1876bc5ed</code></td><td class="prog">t1=T(x1,x2,x3;36); t2=T(x0,x3,t1;d2); t3=T(x1,t1,t2;d8); t4=T(x1,t1,t2;4a); t5=T(x3,t1,t4;b4); t6=T(x3,t3,t4;56); y = (t2, t3, t5, t6)</td></tr>
+<tr><td>77</td><td><code>0123458a69c7befd</code></td><td>13</td><td>5</td><td><code>0a7824651dc93bfe</code></td><td class="prog">t1=T(x0,x1,x2;b4); t2=T(x1,x3,t1;6c); t3=T(x2,x3,t1;d2); t4=T(x1,t1,t3;e4); t5=T(x0,x3,t4;d8); y = (t2, t3, t4, t5)</td></tr>
+<tr><td>78</td><td><code>0123458a69ce7fdb</code></td><td>13+</td><td>5</td><td><code>07e123d6ab89f4c5</code></td><td class="prog">t1=T(x1,x2,x3;a6); t2=T(x0,x2,t1;b4); t3=T(x1,t1,t2;1e); t4=T(x2,t1,t3;72); t5=T(x0,x3,t4;4e); y = (t2, t3, t4, t5)</td></tr>
+<tr><td>79</td><td><code>012345786acfb9ed</code></td><td>11</td><td>5</td><td><code>02463d719b8eca5f</code></td><td class="prog">t1=T(x0,x1,x3;c6); t2=T(x1,x2,x3;c6); t3=T(x0,x3,t2;d2); t4=T(t1,t2,t3;b4); t5=T(x3,t1,t4;d2); y = (t2, t3, t4, t5)</td></tr>
+<tr><td>80</td><td><code>012345786aceb9df</code></td><td>11</td><td>5</td><td><code>023579861b4adfce</code></td><td class="prog">t1=T(x1,x2,x3;1e); t2=T(x0,x3,t1;d2); t3=T(x1,x2,t2;98); t4=T(x2,x3,t3;ea); t5=T(x2,x3,t2;d8); y = (t1, t2, t4, t5)</td></tr>
+<tr><td>81</td><td><code>0123458a6bcf97ed</code></td><td>11</td><td>5</td><td><code>0a397f5d1bec2648</code></td><td class="prog">t1=T(x1,x2,x3;56); t2=T(x0,x2,t1;9c); t3=T(x0,x1,t2;36); t4=T(t1,t2,t3;c6); t5=T(x0,t2,t4;d2); y = (t1, t3, t4, t5)</td></tr>
+<tr><td>82</td><td><code>0123458a6bcedf97</code></td><td>11</td><td>5</td><td><code>09a7dc81bf362e54</code></td><td class="prog">t1=T(x0,x1,x3;b6); t2=T(x1,x2,t1;56); t3=T(x1,x2,x3;3a); t4=T(x0,t2,t3;b4); t5=T(x0,x1,t2;36); y = (t2, t3, t4, t5)</td></tr>
+<tr><td>83</td><td><code>0123458a6bce79fd</code></td><td>12</td><td>5</td><td><code>0bc73afe456d2189</code></td><td class="prog">t1=T(x0,x1,x3;58); t2=T(x0,x2,x3;b4); t3=T(x0,x2,t1;a6); t4=T(x1,x2,x3;72); t5=T(x1,x2,t1;da); y = (t2, t3, t4, t5)</td></tr>
+<tr><td>84</td><td><code>012345687aceb9fd</code></td><td>10</td><td>5</td><td><code>095c2b6e7da1834f</code></td><td class="prog">t1=T(x0,x1,x3;b6); t2=T(x0,x2,t1;a2); t3=T(x0,x2,x3;c6); t4=T(x1,x2,x3;d2); t5=T(x0,x3,t4;b4); y = (t2, t3, t4, t5)</td></tr>
+<tr><td>85</td><td><code>0123458a69cde7fb</code></td><td>12</td><td>6</td><td><code>0e71465f3b892cda</code></td><td class="prog">t1=T(x0,x1,x2;6a); t2=T(x0,x3,t1;d2); t3=T(x1,x3,t1;b4); t4=T(t1,t2,t3;1e); t5=T(x2,x3,t4;72); t6=T(x3,t2,t4;d8); y = (t3, t4, t5, t6)</td></tr>
+<tr><td>86</td><td><code>012345786acde9bf</code></td><td>13</td><td>5</td><td><code>029b71685fc43dea</code></td><td class="prog">t1=T(x1,x2,x3;1e); t2=T(x0,x3,t1;b4); t3=T(x0,x2,t2;6c); t4=T(x3,t2,t3;d2); t5=T(x1,t2,t4;d8); y = (t1, t3, t4, t5)</td></tr>
+<tr><td>87</td><td><code>0123458a69bcf7ed</code></td><td>13</td><td>6</td><td><code>0f5c8a6b13249ed7</code></td><td class="prog">t1=T(x0,x1,x2;94); t2=T(x0,x3,t1;a6); t3=T(x0,x1,t2;b4); t4=T(x3,t2,t3;96); t5=T(x1,t3,t4;b4); t6=T(x2,t4,t5;72); y = (t2, t3, t5, t6)</td></tr>
+<tr><td>88</td><td><code>0123458a697cbfde</code></td><td>13</td><td>6</td><td><code>0142da3b86f957ce</code></td><td class="prog">t1=T(x0,x1,x3;36); t2=T(x1,x2,t1;6c); t3=T(x3,t1,t2;96); t4=T(x0,t2,t3;d2); t5=T(x3,t2,t4;e4); t6=T(t1,t3,t5;1e); y = (t3, t4, t5, t6)</td></tr>
+<tr><td>89</td><td><code>0123458a697cbefd</code></td><td>13</td><td>6</td><td><code>04c91b3ae65df728</code></td><td class="prog">t1=T(x0,x1,x3;36); t2=T(x0,x2,x3;a6); t3=T(x1,x2,t1;9c); t4=T(x2,t1,t2;d8); t5=T(x3,t1,t3;e4); t6=T(x0,t1,t5;78); y = (t3, t4, t5, t6)</td></tr>
+<tr><td>90</td><td><code>0123458a69c7debf</code></td><td>13</td><td>6</td><td><code>0b3c12458a96dfe7</code></td><td class="prog">t1=T(x0,x1,x3;d0); t2=T(x1,x2,t1;96); t3=T(x2,x3,t1;36); t4=T(x0,x1,t3;74); t5=T(x1,x3,t3;64); t6=T(x2,x3,t1;46); y = (t2, t4, t5, t6)</td></tr>
+<tr><td>91</td><td><code>0123458a69cb7efd</code></td><td>13</td><td>6</td><td><code>083af927641bd5ce</code></td><td class="prog">t1=T(x0,x1,x3;9c); t2=T(x1,x2,t1;6c); t3=T(x0,t1,t2;3e); t4=x3^t3; t5=T(x3,t1,t2;72); t6=T(x0,t3,t5;78); y = (t2, t4, t5, t6)</td></tr>
+<tr><td>92</td><td><code>0123457869ceafdb</code></td><td>13+</td><td>6</td><td><code>0581adc9b36742fe</code></td><td class="prog">t1=T(x0,x1,x2;56); t2=T(x0,x3,t1;b4); t3=T(x2,x3,t1;6c); t4=T(t1,t2,t3;a4); t5=T(x1,t1,t4;96); t6=T(t1,t2,t5;1e); y = (t2, t3, t5, t6)</td></tr>
+<tr><td>93</td><td><code>0123458a6cbd7e9f</code></td><td>11</td><td>5</td><td><code>07fc6b3e5498da12</code></td><td class="prog">t1=T(x0,x1,x3;1e); t2=T(x2,x3,t1;72); t3=T(x2,x3,t1;ec); t4=T(x1,t2,t3;56); t5=T(x1,x2,t3;78); y = (t1, t2, t4, t5)</td></tr>
+<tr><td>94</td><td><code>0123458a6c9fdbe7</code></td><td>11</td><td>5</td><td><code>0b9254761f8edc3a</code></td><td class="prog">t1=T(x0,x1,x3;36); t2=T(x0,x2,t1;2e); t3=T(x0,x1,x2;d8); t4=T(x2,x3,t3;78); t5=T(x3,t2,t4;b4); y = (t2, t3, t4, t5)</td></tr>
+<tr><td>95</td><td><code>0123458a6c9fbd7e</code></td><td>12</td><td>5</td><td><code>0d2b3a84efc95761</code></td><td class="prog">t1=T(x0,x2,x3;4c); t2=T(x0,x1,t1;52); t3=T(x1,x3,t1;96); t4=T(x0,x3,t3;9c); t5=T(x2,t2,t4;1e); y = (t2, t3, t4, t5)</td></tr>
+<tr><td>96</td><td><code>0123458a69cb7fde</code></td><td>13</td><td>6</td><td><code>026ce41573d98bfa</code></td><td class="prog">t1=T(x0,x2,x3;a2); t2=T(x1,x2,t1;6a); t3=T(x1,x2,x3;74); t4=T(x0,t2,t3;56); t5=T(x0,t1,t4;1e); t6=T(x2,t3,t4;b4); y = (t2, t4, t5, t6)</td></tr>
+<tr><td>97</td><td><code>0123458a69cfbed7</code></td><td>13</td><td>5</td><td><code>08c46972135bfdea</code></td><td class="prog">t1=T(x0,x1,x3;9c); t2=T(x2,x3,t1;6c); t3=T(x0,x2,t2;6c); t4=T(x0,t1,t3;1e); t5=T(t1,t2,t4;78); y = (t2, t3, t4, t5)</td></tr>
+<tr><td>98</td><td><code>0123458a69cfeb7d</code></td><td>13</td><td>6</td><td><code>0fea67843c1d295b</code></td><td class="prog">t1=T(x0,x2,x3;78); t2=T(x1,x3,t1;c6); t3=T(x2,t1,t2;70); t4=T(x1,t2,t3;96); t5=T(t1,t2,t4;d2); t6=T(x2,t1,t5;1e); y = (t2, t4, t5, t6)</td></tr>
+<tr><td>99</td><td><code>0123458a6cf7be9d</code></td><td>13</td><td>6</td><td><code>0a84d952fb17ec36</code></td><td class="prog">t1=T(x0,x1,x3;78); t2=T(x1,x2,t1;7c); t3=T(x2,x3,t2;6c); t4=T(x3,t1,t2;74); t5=T(t1,t3,t4;1e); t6=T(x1,t1,t5;1e); y = (t3, t4, t5, t6)</td></tr>
+<tr><td>100</td><td><code>012345786acfbd9e</code></td><td>13</td><td>6</td><td><code>0fb74de318296ac5</code></td><td class="prog">t1=T(x1,x2,x3;d2); t2=T(x0,x2,t1;92); t3=T(x0,x3,t2;ba); t4=T(x3,t1,t2;1e); t5=T(x0,x2,t4;6c); t6=T(x0,x1,t1;78); y = (t3, t4, t5, t6)</td></tr>
+<tr><td>101</td><td><code>0123458a6cf7bd9e</code></td><td>13</td><td>6</td><td><code>048cd79a25ef136b</code></td><td class="prog">t1=T(x0,x2,x3;68); t2=T(x1,x2,t1;6e); t3=T(x1,x3,t1;e6); t4=T(x1,x3,t2;42); t5=T(x0,x2,t4;9a); t6=T(x1,t1,t4;72); y = (t2, t3, t5, t6)</td></tr>
+<tr><td>102</td><td><code>012345786abcf9ed</code></td><td>13</td><td>6</td><td><code>0c7e34d251f68b9a</code></td><td class="prog">t1=T(x0,x1,x2;f6); t2=T(x0,x2,x3;56); t3=T(x0,x1,t2;1e); t4=T(x1,x2,t3;78); t5=T(x2,t2,t4;4e); t6=T(x2,t1,t2;78); y = (t3, t4, t5, t6)</td></tr>
+<tr><td>103</td><td><code>012345786ac9debf</code></td><td>13</td><td>6</td><td><code>04b51dec69f73a82</code></td><td class="prog">t1=T(x0,x2,x3;d6); t2=T(x0,x1,x3;2c); t3=T(x1,x2,t2;36); t4=T(x3,t1,t2;da); t5=T(x0,t1,t4;68); t6=T(x2,t2,t5;ec); y = (t3, t4, t5, t6)</td></tr>
+<tr><td>104</td><td><code>012345786ac9edfb</code></td><td>13</td><td>6</td><td><code>018b47d923fae56c</code></td><td class="prog">t1=T(x0,x2,x3;a6); t2=T(x0,x1,t1;78); t3=T(x1,x2,t2;68); t4=T(x0,x3,t3;6c); t5=T(x0,x2,t3;8e); t6=T(x1,x3,t1;b4); y = (t2, t4, t5, t6)</td></tr>
+<tr><td>105</td><td><code>0123458a69cef7db</code></td><td>13+</td><td>6</td><td><code>04c85bea79fd6312</code></td><td class="prog">t1=T(x0,x1,x3;6c); t2=T(x2,x3,t1;9c); t3=T(x0,x2,t2;c6); t4=T(x0,t1,t3;b4); t5=T(x2,t3,t4;56); t6=T(t1,t2,t4;78); y = (t2, t3, t5, t6)</td></tr>
+<tr><td>106</td><td><code>0123458a6c9d7fbe</code></td><td>11</td><td>5</td><td><code>04f32e9d87b6a15c</code></td><td class="prog">t1=T(x0,x1,x3;6c); t2=T(x1,x2,t1;36); t3=T(x3,t1,t2;b4); t4=T(x0,t1,t3;b4); t5=T(t2,t3,t4;6c); y = (t1, t2, t4, t5)</td></tr>
+<tr><td>107</td><td><code>0123458a6b9cde7f</code></td><td>11</td><td>5</td><td><code>0c78d945ea12f36b</code></td><td class="prog">t1=T(x0,x1,x2;a6); t2=T(x2,x3,t1;c6); t3=T(x1,t1,t2;96); t4=T(x0,t2,t3;1e); t5=T(x1,t3,t4;4e); y = (t1, t2, t4, t5)</td></tr>
+<tr><td>108</td><td><code>012345786acfb9de</code></td><td>11</td><td>5</td><td><code>085b4c9fa3d26e71</code></td><td class="prog">t1=T(x0,x2,x3;d2); t2=T(x0,x1,t1;9c); t3=T(x1,x3,t1;6c); t4=T(x1,x2,t3;9c); t5=T(x2,t1,t4;9c); y = (t2, t3, t4, t5)</td></tr>
+<tr><td>109</td><td><code>0123458a6c9d7efb</code></td><td>11</td><td>5</td><td><code>0e97fd6c284a3b51</code></td><td class="prog">t1=T(x1,x2,x3;9c); t2=T(x0,x3,t1;52); t3=T(x1,x3,t2;96); t4=T(x0,x3,t3;36); t5=T(x0,x1,t2;ba); y = (t1, t3, t4, t5)</td></tr>
+<tr><td>110</td><td><code>012345786a9cdfeb</code></td><td>11</td><td>5</td><td><code>0b74a8fd9625e13c</code></td><td class="prog">t1=T(x0,x2,x3;62); t2=T(x0,x1,t1;96); t3=T(x0,x1,x2;1e); t4=T(x1,x3,t3;78); t5=T(x2,t2,t4;b4); y = (t2, t3, t4, t5)</td></tr>
+<tr><td>111</td><td><code>012345786acfdeb9</code></td><td>12</td><td>5</td><td><code>0278ce341fa965bd</code></td><td class="prog">t1=T(x1,x2,x3;78); t2=T(x0,x3,t1;c6); t3=T(x0,x1,t1;1e); t4=T(x2,t2,t3;78); t5=T(x2,t1,t4;36); y = (t2, t3, t4, t5)</td></tr>
+<tr><td>112</td><td><code>012345786a9cedfb</code></td><td>12</td><td>5</td><td><code>016d98524fe7c3ab</code></td><td class="prog">t1=T(x0,x2,x3;b4); t2=T(x1,x3,t1;d8); t3=T(x1,x2,x3;96); t4=T(x2,t2,t3;1e); t5=T(t1,t3,t4;c6); y = (t1, t2, t4, t5)</td></tr>
+<tr><td>113</td><td><code>012345786acb9efd</code></td><td>12</td><td>5</td><td><code>0bd24c6ea8f19735</code></td><td class="prog">t1=T(x0,x1,x3;36); t2=T(x2,x3,t1;c6); t3=T(x0,t1,t2;96); t4=T(x0,x2,t2;c6); t5=T(t1,t3,t4;78); y = (t2, t3, t4, t5)</td></tr>
+<tr><td>114</td><td><code>012345786acf9dbe</code></td><td>12</td><td>5</td><td><code>0169ec4ab872fd35</code></td><td class="prog">t1=T(x0,x2,x3;9a); t2=T(x0,x1,x2;36); t3=T(x0,t1,t2;1e); t4=T(x2,t2,t3;d8); t5=T(x1,x3,t4;1e); y = (t1, t3, t4, t5)</td></tr>
+<tr><td>115</td><td><code>0123458a6bc7f9ed</code></td><td>12</td><td>5</td><td><code>081b45fc6e97a3d2</code></td><td class="prog">t1=T(x0,x1,x2;6c); t2=T(x0,x2,x3;1e); t3=T(x3,t1,t2;78); t4=T(x2,x3,t3;78); t5=T(t1,t2,t4;c6); y = (t1, t3, t4, t5)</td></tr>
+<tr><td>116</td><td><code>012345786acb9fed</code></td><td>13</td><td>6</td><td><code>01438257f9db6eca</code></td><td class="prog">t1=T(x0,x2,x3;ba); t2=T(x1,x2,t1;62); t3=T(x0,x1,t2;dc); t4=T(x0,t1,t3;a4); t5=T(x1,t1,t4;78); t6=T(x2,x3,t3;9c); y = (t2, t4, t5, t6)</td></tr>
+<tr><td>117-118_1</td><td><code>012345786a9cedbf</code></td><td>13+</td><td>6</td><td><code>0a4eb1df863295c7</code></td><td class="prog">t1=T(x0,x1,x3;c6); t2=T(x1,x2,t1;ca); t3=T(x1,x2,t1;9c); t4=T(x0,t1,t3;d2); t5=T(x1,x3,t2;b4); t6=T(x3,t2,t4;4e); y = (t3, t4, t5, t6)</td></tr>
+<tr><td>117-118_2</td><td><code>0123458a6c7fbed9</code></td><td>13+</td><td>6</td><td><code>0ac6f97d8543b2e1</code></td><td class="prog">t1=T(x0,x1,x2;78); t2=T(x0,x1,x3;56); t3=T(x2,t1,t2;b4); t4=T(x1,t1,t3;c6); t5=T(x1,t2,t3;d2); t6=T(t2,t4,t5;78); y = (t3, t4, t5, t6)</td></tr>
+<tr><td>119</td><td><code>012345786ac9edbf</code></td><td>12</td><td>5</td><td><code>0a8e9c641bdf2357</code></td><td class="prog">t1=T(x0,x1,x2;e8); t2=T(x2,x3,t1;9c); t3=T(x0,x2,t2;b4); t4=T(x1,x3,t1;e2); t5=T(x1,x2,t3;36); y = (t2, t3, t4, t5)</td></tr>
+<tr><td>120</td><td><code>012345786abc9fed</code></td><td>12</td><td>5</td><td><code>05623f1c8b749dae</code></td><td class="prog">t1=T(x1,x2,x3;9c); t2=T(x0,x1,t1;36); t3=T(x3,t1,t2;6c); t4=T(x0,x2,t3;d2); t5=T(x2,x3,t4;e4); y = (t2, t3, t4, t5)</td></tr>
+<tr><td>121</td><td><code>012345786acbe9df</code></td><td>12</td><td>6</td><td><code>086fc4e739db152a</code></td><td class="prog">t1=T(x0,x1,x3;c8); t2=T(x2,x3,t1;6e); t3=T(x0,x2,t2;c6); t4=T(x1,x2,t3;92); t5=T(x3,t3,t4;4e); t6=T(x0,t3,t5;78); y = (t2, t4, t5, t6)</td></tr>
+<tr><td>122</td><td><code>0123458a69bce7df</code></td><td>12</td><td>6</td><td><code>08175dc2af96e34b</code></td><td class="prog">t1=T(x1,x2,x3;34); t2=T(x0,x3,t1;6a); t3=T(x0,x1,x3;e2); t4=T(x0,x2,t3;6c); t5=T(x0,x1,x3;36); t6=T(t2,t4,t5;9a); y = (t2, t3, t4, t6)</td></tr>
+<tr><td>123</td><td><code>0123458a69c7fdbe</code></td><td>12</td><td>5</td><td><code>0ac271395f8e46bd</code></td><td class="prog">t1=T(x1,x2,x3;c6); t2=T(x0,x2,t1;78); t3=T(x1,x3,t2;da); t4=T(x0,x3,t3;86); t5=T(x1,x2,t3;a2); y = (t1, t2, t4, t5)</td></tr>
+<tr><td>124</td><td><code>012345786acfbde9</code></td><td>12</td><td>6</td><td><code>04a7e36f2b18c95d</code></td><td class="prog">t1=T(x0,x1,x3;98); t2=T(x0,x2,t1;da); t3=T(x1,x2,x3;56); t4=T(x1,x2,t1;1e); t5=T(x0,x2,t4;6c); t6=T(x0,x3,t4;da); y = (t2, t3, t5, t6)</td></tr>
+<tr><td>125</td><td><code>012345786acb9fde</code></td><td>12</td><td>5</td><td><code>0b31d24acf65e987</code></td><td class="prog">t1=T(x0,x1,x2;a6); t2=T(x0,x3,t1;d2); t3=T(x1,t1,t2;c6); t4=T(x2,x3,t3;9c); t5=T(x1,t2,t4;1e); y = (t2, t3, t4, t5)</td></tr>
+<tr><td>126</td><td><code>0123457869ceafbd</code></td><td>12</td><td>5</td><td><code>076f8129ca3b54ed</code></td><td class="prog">t1=T(x0,x1,x2;36); t2=T(x0,x3,t1;78); t3=T(x2,t1,t2;1e); t4=T(x2,x3,t3;c6); t5=T(t1,t2,t4;1e); y = (t2, t3, t4, t5)</td></tr>
+<tr><td>127</td><td><code>012345786ace9dfb</code></td><td>12</td><td>6</td><td><code>0126e7af8cd9435b</code></td><td class="prog">t1=T(x0,x1,x3;68); t2=T(x0,x2,t1;da); t3=T(x0,x2,x3;e6); t4=T(x1,x2,t3;98); t5=T(x1,x2,t1;a6); t6=T(x1,t2,t3;a2); y = (t2, t4, t5, t6)</td></tr>
+<tr><td>128</td><td><code>0123458a69c7dfeb</code></td><td>13</td><td>6</td><td><code>04bf95c2e637a81d</code></td><td class="prog">t1=T(x0,x2,x3;a6); t2=T(x1,x2,x3;b4); t3=T(x2,t1,t2;1e); t4=T(x0,t1,t3;6c); t5=T(x0,t2,t4;d2); t6=T(t3,t4,t5;9c); y = (t2, t3, t5, t6)</td></tr>
+<tr><td>129</td><td><code>0123458a69cebdf7</code></td><td>13</td><td>6</td><td><code>0f4b51893762edac</code></td><td class="prog">t1=T(x1,x2,x3;a6); t2=T(x0,x1,t1;72); t3=T(x0,x2,x3;3a); t4=T(x0,x2,t1;7c); t5=x1^t4; t6=T(x2,t1,t2;72); y = (t2, t3, t5, t6)</td></tr>
+<tr><td>130</td><td><code>012345786acd9feb</code></td><td>13</td><td>6</td><td><code>03651ba947e2fdc8</code></td><td class="prog">t1=T(x0,x1,x3;bc); t2=T(x1,x2,t1;5e); t3=T(x2,x3,t1;6a); t4=T(x0,x2,t3;16); t5=T(x1,x3,t4;a4); t6=T(x2,x3,t4;d8); y = (t2, t3, t5, t6)</td></tr>
+<tr><td>131</td><td><code>0123458a69bcedf7</code></td><td>12</td><td>6</td><td><code>07b31e59c8d426fa</code></td><td class="prog">t1=T(x0,x2,x3;b4); t2=T(x1,x3,t1;72); t3=T(x1,x2,t1;4a); t4=T(x2,x3,t2;d2); t5=T(x2,x3,t3;96); t6=T(t1,t2,t5;1e); y = (t2, t4, t5, t6)</td></tr>
+<tr><td>132</td><td><code>012345786acd9fbe</code></td><td>12</td><td>5</td><td><code>0cf7e65134bad298</code></td><td class="prog">t1=T(x0,x1,x3;4e); t2=T(x0,x1,x3;9c); t3=T(x1,x2,t1;36); t4=T(x3,t2,t3;1e); t5=T(x2,t2,t4;6c); y = (t1, t3, t4, t5)</td></tr>
+<tr><td>133</td><td><code>012345786acd9efb</code></td><td>12</td><td>5</td><td><code>041d6278e59acbf3</code></td><td class="prog">t1=T(x1,x2,x3;6a); t2=T(x0,x1,t1;6c); t3=T(x2,t1,t2;b4); t4=T(x0,x2,t3;1e); t5=T(t1,t2,t4;78); y = (t2, t3, t4, t5)</td></tr>
+<tr><td>134</td><td><code>0123458a67bcedf9</code></td><td>11</td><td>5</td><td><code>0c376d12eabf4598</code></td><td class="prog">t1=T(x0,x1,x2;36); t2=T(x0,x1,x2;6c); t3=T(x2,x3,t2;1e); t4=T(x2,t1,t3;c6); t5=T(x3,t3,t4;d2); y = (t2, t3, t4, t5)</td></tr>
+<tr><td>135</td><td><code>012345896abcedf7</code></td><td>11</td><td>5</td><td><code>07652fed41a93cb8</code></td><td class="prog">t1=T(x0,x2,x3;ac); t2=T(x0,x2,x3;78); t3=T(x0,x1,t1;1e); t4=T(x1,x3,t2;36); t5=T(x1,x2,t4;d8); y = (t2, t3, t4, t5)</td></tr>
+<tr><td>136</td><td><code>012345786acbf9ed</code></td><td>12</td><td>5</td><td><code>01edab87945263cf</code></td><td class="prog">t1=T(x1,x2,x3;6a); t2=T(x0,x2,t1;d2); t3=T(x1,x2,t2;9c); t4=T(x1,t1,t2;b4); t5=T(t1,t3,t4;1e); y = (t2, t3, t4, t5)</td></tr>
+<tr><td>137</td><td><code>012345786acebd9f</code></td><td>12</td><td>5</td><td><code>0d76c914e38baf25</code></td><td class="prog">t1=T(x0,x2,x3;6c); t2=T(x0,x1,x3;b4); t3=T(x1,x3,t1;9c); t4=T(t1,t2,t3;1e); t5=T(x1,x2,t4;1e); y = (t2, t3, t4, t5)</td></tr>
+<tr><td>138</td><td><code>012345786acdf9eb</code></td><td>12</td><td>6</td><td><code>05dab23cf917e648</code></td><td class="prog">t1=T(x0,x1,x2;b4); t2=T(x0,x1,x2;d2); t3=T(x2,x3,t1;1e); t4=T(t1,t2,t3;1e); t5=T(x3,t1,t4;b4); t6=T(t2,t3,t5;78); y = (t3, t4, t5, t6)</td></tr>
+<tr><td>139</td><td><code>0123458a6bcde9f7</code></td><td>12</td><td>5</td><td><code>0edb1acf39428576</code></td><td class="prog">t1=T(x0,x1,x2;6c); t2=T(x2,x3,t1;96); t3=T(x0,x3,t2;78); t4=T(x0,t1,t3;6c); t5=T(x3,t3,t4;1e); y = (t2, t3, t4, t5)</td></tr>
+<tr><td>140</td><td><code>0123458a67bc9fde</code></td><td>12</td><td>5</td><td><code>023e7d614cb8f5a9</code></td><td class="prog">t1=T(x0,x2,x3;2c); t2=T(x0,x1,x2;a6); t3=T(x0,t1,t2;1e); t4=T(x1,x3,t2;1e); t5=T(x3,t1,t4;d2); y = (t2, t3, t4, t5)</td></tr>
+<tr><td>141</td><td><code>012345896abc7fde</code></td><td>12</td><td>5</td><td><code>0e972f18ca645bd3</code></td><td class="prog">t1=T(x0,x1,x2;c6); t2=T(x2,x3,t1;d2); t3=T(x0,t1,t2;b4); t4=T(x0,x3,t3;6c); t5=T(x3,t1,t3;36); y = (t2, t3, t4, t5)</td></tr>
+<tr><td>142</td><td><code>012345786ace9bfd</code></td><td>9</td><td>4</td><td><code>08d43bcf6e7a1925</code></td><td class="prog">t1=T(x0,x1,x2;a6); t2=T(x2,x3,t1;6c); t3=T(x1,t1,t2;d2); t4=T(x0,t2,t3;d2); y = (t1, t2, t3, t4)</td></tr>
+<tr><td>143</td><td><code>012345786acf9bde</code></td><td>9</td><td>4</td><td><code>041526f38b7cad9e</code></td><td class="prog">t1=T(x0,x1,x3;6c); t2=T(x2,x3,t1;78); t3=T(x0,t1,t2;78); t4=T(x0,x3,t3;c6); y = (t1, t2, t3, t4)</td></tr>
+<tr><td>144</td><td><code>012345786acfde9b</code></td><td>10</td><td>5</td><td><code>0967542acd81bfe3</code></td><td class="prog">t1=T(x0,x2,x3;4c); t2=T(x0,x1,t1;52); t3=T(x1,x2,x3;d8); t4=T(x1,x3,t1;96); t5=T(x0,x3,t4;9c); y = (t2, t3, t4, t5)</td></tr>
+<tr><td>145</td><td><code>012345786acedfb9</code></td><td>10</td><td>5</td><td><code>05c9ef671a8bd243</code></td><td class="prog">t1=T(x0,x1,x3;d2); t2=T(x0,x2,x3;e4); t3=T(x1,x3,t2;98); t4=T(x0,x2,t3;56); t5=T(x1,x2,t3;36); y = (t1, t2, t4, t5)</td></tr>
+<tr><td>146</td><td><code>012345896ace7bfd</code></td><td>10</td><td>4</td><td><code>0246b58e31fdac79</code></td><td class="prog">t1=T(x1,x2,x3;a6); t2=T(x0,x3,t1;1e); t3=T(x1,x2,t2;b4); t4=T(x2,t1,t3;78); y = (t1, t2, t3, t4)</td></tr>
+<tr><td>147</td><td><code>0123458a67cf9bde</code></td><td>10</td><td>4</td><td><code>0c1dea956f3287b4</code></td><td class="prog">t1=T(x0,x1,x3;6c); t2=T(x2,x3,t1;9c); t3=T(x0,t1,t2;d2); t4=T(x0,x2,t3;6c); y = (t1, t2, t3, t4)</td></tr>
+<tr><td>148</td><td><code>0123458a67cf9bed</code></td><td>10</td><td>4</td><td><code>012d6f3489e5ab7c</code></td><td class="prog">t1=T(x0,x1,x2;78); t2=T(x0,x1,x2;2e); t3=T(x1,x3,t2;d2); t4=T(x3,t1,t3;78); y = (t1, t2, t3, t4)</td></tr>
+<tr><td>149</td><td><code>0123457869acefdb</code></td><td>10</td><td>5</td><td><code>094d67fec38b251a</code></td><td class="prog">t1=T(x0,x1,x2;78); t2=T(x2,x3,t1;78); t3=T(x1,x3,t2;36); t4=T(x1,t1,t2;4e); t5=T(x3,t2,t4;56); y = (t1, t2, t3, t5)</td></tr>
+<tr><td>150</td><td><code>012345896acf7bed</code></td><td>10</td><td>4</td><td><code>018d23a7efc954b6</code></td><td class="prog">t1=T(x0,x2,x3;78); t2=T(x1,x2,x3;c6); t3=T(x1,x3,t1;6c); t4=T(x1,x2,t3;72); y = (t1, t2, t3, t4)</td></tr>
+<tr><td>151</td><td><code>0123458a67bc9efd</code></td><td>11</td><td>5</td><td><code>089fbd714c532e6a</code></td><td class="prog">t1=T(x1,x2,x3;74); t2=T(x0,x2,t1;6c); t3=T(x0,x1,x2;c2); t4=T(x2,x3,t3;56); t5=T(x0,t1,t4;b4); y = (t1, t2, t4, t5)</td></tr>
+<tr><td>152</td><td><code>0123457869acfebd</code></td><td>11</td><td>5</td><td><code>01834c57eb69afd2</code></td><td class="prog">t1=T(x0,x1,x3;9c); t2=T(x0,x2,t1;78); t3=T(x3,t1,t2;72); t4=T(x2,t2,t3;d2); t5=T(x3,t1,t2;b4); y = (t2, t3, t4, t5)</td></tr>
+<tr><td>153</td><td><code>012345896abce7df</code></td><td>11</td><td>5</td><td><code>02695e31c8afd4b7</code></td><td class="prog">t1=T(x0,x1,x2;ca); t2=T(x0,x1,x3;9c); t3=T(x0,x3,t1;2e); t4=T(x1,x2,t3;5e); t5=T(x2,x3,t3;9e); y = (t1, t2, t4, t5)</td></tr>
+<tr><td>154</td><td><code>0123458a6bcfed79</code></td><td>11</td><td>5</td><td><code>0a3b2cd9768f54e1</code></td><td class="prog">t1=T(x0,x1,x3;c6); t2=T(x0,x3,t1;96); t3=T(x0,x2,t1;36); t4=T(x3,t2,t3;b4); t5=T(t1,t2,t4;9c); y = (t1, t3, t4, t5)</td></tr>
+<tr><td>155</td><td><code>012345896abc7efd</code></td><td>10</td><td>4</td><td><code>09a1678f54edb2c3</code></td><td class="prog">t1=T(x0,x1,x3;d2); t2=T(x1,x2,t1;9c); t3=T(x2,x3,t2;6c); t4=T(x1,t1,t3;b4); y = (t1, t2, t3, t4)</td></tr>
+<tr><td>156</td><td><code>012345786abcedf9</code></td><td>12</td><td>6</td><td><code>0c86fb957314ea2d</code></td><td class="prog">t1=T(x0,x1,x3;6a); t2=T(x2,x3,t1;78); t3=T(x1,t1,t2;4e); t4=T(x0,x1,t3;d2); t5=T(x2,t3,t4;c2); t6=T(x1,t1,t5;1a); y = (t2, t3, t4, t6)</td></tr>
+<tr><td>157</td><td><code>0123457869cefbda</code></td><td>13</td><td>6</td><td><code>091487dc2ba5ef36</code></td><td class="prog">t1=T(x1,x2,x3;24); t2=T(x0,x1,t1;b4); t3=T(x0,x3,t1;6c); t4=T(x1,x2,x3;b4); t5=T(x0,x2,t4;e4); t6=T(t2,t4,t5;36); y = (t2, t3, t5, t6)</td></tr>
+<tr><td>158</td><td><code>0123458a69ce7fbd</code></td><td>13</td><td>6</td><td><code>07ba2f9614583ecd</code></td><td class="prog">t1=T(x1,x2,x3;b6); t2=T(x0,x2,t1;96); t3=T(x0,x3,t1;76); t4=T(x0,x2,t3;b2); t5=T(x1,t1,t4;6a); t6=T(x1,x2,t4;68); y = (t2, t3, t5, t6)</td></tr>
+<tr><td>159</td><td><code>012345786abc9fde</code></td><td>13</td><td>6</td><td><code>0e164a978cf3bd52</code></td><td class="prog">t1=T(x1,x2,x3;68); t2=T(x0,x1,t1;ae); t3=T(x0,x1,t1;3a); t4=T(x0,x3,t3;78); t5=T(x0,x2,t1;96); t6=T(x1,x3,t3;ae); y = (t2, t4, t5, t6)</td></tr>
+<tr><td>160</td><td><code>012345786acfd9be</code></td><td>13</td><td>6</td><td><code>012d6b45fa893e7c</code></td><td class="prog">t1=T(x1,x2,x3;9e); t2=T(x0,x3,t1;78); t3=T(x0,x1,t1;2a); t4=T(x0,x3,t1;28); t5=T(x1,x2,t4;e6); t6=T(x2,x3,t4;6e); y = (t2, t3, t5, t6)</td></tr>
+<tr><td>161</td><td><code>012345786acf9ebd</code></td><td>13</td><td>6</td><td><code>0f4c185327ea69bd</code></td><td class="prog">t1=T(x0,x2,x3;78); t2=T(x1,x2,t1;c6); t3=T(x3,t1,t2;d8); t4=T(x1,t1,t3;78); t5=T(t1,t3,t4;1e); t6=T(x3,t4,t5;96); y = (t2, t3, t4, t6)</td></tr>
+<tr><td>162</td><td><code>012345786acfeb9d</code></td><td>13</td><td>6</td><td><code>09c72ba3f8451ed6</code></td><td class="prog">t1=T(x1,x2,x3;9a); t2=T(x0,x3,t1;78); t3=T(x2,t1,t2;78); t4=T(x1,t1,t3;d8); t5=T(t2,t3,t4;72); t6=T(x1,t1,t5;96); y = (t2, t3, t4, t6)</td></tr>
+<tr><td>163</td><td><code>012345786abce9fd</code></td><td>11</td><td>5</td><td><code>0a39b1fd46578ec2</code></td><td class="prog">t1=T(x1,x2,x3;74); t2=T(x0,x1,t1;9c); t3=T(x0,x3,t1;d2); t4=T(x2,x3,t2;ac); t5=T(x0,x2,t4;9c); y = (t1, t3, t4, t5)</td></tr>
+<tr><td>164</td><td><code>012345786abced9f</code></td><td>11</td><td>5</td><td><code>027d31b94e865fca</code></td><td class="prog">t1=T(x1,x2,x3;5c); t2=T(x0,x3,t1;d2); t3=T(x0,x2,t1;36); t4=T(x1,x3,t3;ac); t5=T(x1,t2,t4;78); y = (t1, t2, t4, t5)</td></tr>
+<tr><td>165</td><td><code>012345786ac9defb</code></td><td>11</td><td>5</td><td><code>01e93876cfab4d25</code></td><td class="prog">t1=T(x0,x2,x3;2e); t2=T(x0,x2,x3;b4); t3=T(x1,t1,t2;d8); t4=T(x1,x3,t3;6c); t5=T(x1,x2,t1;36); y = (t2, t3, t4, t5)</td></tr>
+<tr><td>166</td><td><code>012345786abcfde9</code></td><td>11</td><td>5</td><td><code>016b72548fcda9e3</code></td><td class="prog">t1=T(x0,x2,x3;b4); t2=T(x0,x1,x3;a8); t3=T(x1,x2,t2;96); t4=T(x1,t1,t3;78); t5=T(x1,x3,t4;9c); y = (t1, t3, t4, t5)</td></tr>
+<tr><td>167</td><td><code>0123457869acbefd</code></td><td>11</td><td>5</td><td><code>0a1b52478639fecd</code></td><td class="prog">t1=T(x0,x1,x2;c6); t2=T(x0,x3,t1;78); t3=T(x2,t1,t2;d2); t4=T(x2,x3,t3;e8); t5=T(x2,x3,t2;c6); y = (t1, t2, t4, t5)</td></tr>
+<tr><td>168</td><td><code>012345786abce9df</code></td><td>12</td><td>5</td><td><code>02138ad9ef764b5c</code></td><td class="prog">t1=T(x0,x1,x3;6c); t2=T(x2,x3,t1;6c); t3=T(x0,x2,t2;72); t4=T(x0,x3,t2;8e); t5=T(x1,x2,t2;86); y = (t1, t3, t4, t5)</td></tr>
+<tr><td>169</td><td><code>0123457869acbfde</code></td><td>12</td><td>5</td><td><code>02a8d65417efc39b</code></td><td class="prog">t1=T(x0,x1,x3;52); t2=T(x0,x2,t1;56); t3=T(x0,x1,t2;b4); t4=T(x2,x3,t1;b4); t5=T(x1,t3,t4;d2); y = (t2, t3, t4, t5)</td></tr>
+<tr><td>170</td><td><code>0123458a69bcfd7e</code></td><td>12</td><td>5</td><td><code>02f9867531bd4eac</code></td><td class="prog">t1=T(x1,x2,x3;72); t2=T(x0,x1,t1;1e); t3=T(x1,x3,t2;36); t4=T(x0,x2,t3;da); t5=T(x1,x2,t3;74); y = (t1, t2, t4, t5)</td></tr>
+<tr><td>171</td><td><code>012345786acbed9f</code></td><td>12</td><td>6</td><td><code>0d8c43951fae7b62</code></td><td class="prog">t1=T(x0,x1,x2;74); t2=T(x1,x3,t1;1e); t3=T(x2,x3,t1;e8); t4=T(x0,t2,t3;a4); t5=T(x0,x2,t4;74); t6=T(x3,t1,t4;c6); y = (t2, t3, t5, t6)</td></tr>
+<tr><td>172</td><td><code>012345786abc9edf</code></td><td>12</td><td>5</td><td><code>071456892fe3cdba</code></td><td class="prog">t1=T(x1,x2,x3;58); t2=T(x0,x2,t1;96); t3=T(x0,x3,t1;54); t4=T(x1,x2,t2;1e); t5=T(x2,x3,t4;d8); y = (t2, t3, t4, t5)</td></tr>
+<tr><td>173</td><td><code>012345786acebfd9</code></td><td>12</td><td>5</td><td><code>0aef2c6d1b893547</code></td><td class="prog">t1=T(x0,x1,x3;e2); t2=T(x0,x1,x2;5e); t3=T(x1,x3,t2;6a); t4=T(x1,x2,t3;e4); t5=T(x2,x3,t2;1a); y = (t1, t3, t4, t5)</td></tr>
+<tr><td>174</td><td><code>012345786acefb9d</code></td><td>12</td><td>5</td><td><code>09453b76ad81c2fe</code></td><td class="prog">t1=T(x0,x1,x3;e2); t2=T(x0,x2,t1;74); t3=T(x0,x2,t1;c6); t4=T(x1,x3,t3;b4); t5=T(x0,x3,t4;9c); y = (t2, t3, t4, t5)</td></tr>
+<tr><td>175</td><td><code>012345786a9cfdbe</code></td><td>12</td><td>5</td><td><code>05e1c9ad24f36b78</code></td><td class="prog">t1=T(x0,x1,x2;9c); t2=T(x0,x3,t1;78); t3=T(x0,x3,t1;4e); t4=T(x2,t1,t2;9c); t5=T(x2,t3,t4;78); y = (t2, t3, t4, t5)</td></tr>
+<tr><td>176</td><td><code>0123457869acebdf</code></td><td>12</td><td>6</td><td><code>04396e1b2ad5cf78</code></td><td class="prog">t1=T(x0,x1,x3;26); t2=T(x0,x2,x3;5c); t3=T(x1,x2,t2;b4); t4=T(x2,t1,t2;64); t5=T(x3,t2,t3;e4); t6=T(x0,t4,t5;d2); y = (t3, t4, t5, t6)</td></tr>
+<tr><td>177</td><td><code>012345786a9cdebf</code></td><td>12</td><td>5</td><td><code>027918e346df5acb</code></td><td class="prog">t1=T(x0,x1,x2;c6); t2=T(x2,x3,t1;d2); t3=T(x0,x3,t2;d2); t4=T(x3,t2,t3;78); t5=T(t1,t2,t4;6c); y = (t1, t3, t4, t5)</td></tr>
+<tr><td>178</td><td><code>0123458a6bc97fde</code></td><td>12</td><td>6</td><td><code>0ab3c1d257648e9f</code></td><td class="prog">t1=T(x0,x2,x3;62); t2=x1^t1; t3=T(x0,x1,x2;94); t4=T(x0,t1,t3;ba); t5=T(x0,x2,x3;a6); t6=T(x2,t1,t3;32); y = (t2, t4, t5, t6)</td></tr>
+<tr><td>179</td><td><code>0123458a69c7fbed</code></td><td>12</td><td>6</td><td><code>0b2e189374fa5cd6</code></td><td class="prog">t1=T(x0,x1,x2;6a); t2=T(x0,x3,t1;1e); t3=T(x0,x1,t2;28); t4=T(x1,t1,t2;72); t5=T(x3,t1,t4;78); t6=T(t1,t2,t3;98); y = (t2, t4, t5, t6)</td></tr>
+<tr><td>180</td><td><code>012345786acdf9be</code></td><td>13</td><td>6</td><td><code>0bde824fc19367a5</code></td><td class="prog">t1=T(x0,x2,x3;52); t2=T(x0,x1,x2;94); t3=T(x0,t1,t2;ba); t4=T(x3,t1,t2;1c); t5=T(x1,t1,t4;96); t6=T(x2,t1,t5;9e); y = (t3, t4, t5, t6)</td></tr>
+<tr><td>181</td><td><code>012345786acde9fb</code></td><td>13</td><td>6</td><td><code>04ad3b2c15968e7f</code></td><td class="prog">t1=T(x0,x1,x2;62); t2=T(x0,x1,x2;c6); t3=x3^t1; t4=T(x2,t2,t3;b4); t5=T(x0,x3,t4;d8); t6=T(t1,t2,t4;6c); y = (t3, t4, t5, t6)</td></tr>
+<tr><td>182</td><td><code>012345786acd9ebf</code></td><td>13</td><td>5</td><td><code>01c58f4723ba9d6e</code></td><td class="prog">t1=T(x0,x1,x2;c6); t2=T(x0,x3,t1;78); t3=T(x2,x3,t2;6c); t4=T(x2,t1,t3;b4); t5=T(t1,t2,t4;78); y = (t2, t3, t4, t5)</td></tr>
+<tr><td>183</td><td><code>012345786acbde9f</code></td><td>11</td><td>5</td><td><code>0ef9c2db71358a46</code></td><td class="prog">t1=T(x1,x2,x3;72); t2=T(x0,x2,t1;d2); t3=T(x2,x3,t2;16); t4=T(x1,t1,t3;96); t5=T(x3,t1,t4;1e); y = (t1, t2, t4, t5)</td></tr>
+<tr><td>184</td><td><code>012345786acbdfe9</code></td><td>11</td><td>5</td><td><code>01a7be562f89cd43</code></td><td class="prog">t1=T(x0,x2,x3;b4); t2=T(x1,x2,t1;b0); t3=T(x2,x3,t2;96); t4=T(x2,t1,t3;78); t5=T(x1,x2,t4;1e); y = (t1, t3, t4, t5)</td></tr>
+<tr><td>185</td><td><code>0123458a6bc7edf9</code></td><td>11</td><td>5</td><td><code>0c85fb432e679da1</code></td><td class="prog">t1=T(x0,x1,x2;e2); t2=T(x2,x3,t1;6c); t3=T(x1,x3,t2;84); t4=T(x0,x2,t3;b6); t5=T(x1,t1,t4;1e); y = (t1, t2, t4, t5)</td></tr>
+<tr><td>186</td><td><code>0123458a6b9cf7ed</code></td><td>11</td><td>5</td><td><code>0462d1f3cbe5987a</code></td><td class="prog">t1=T(x0,x2,x3;6c); t2=T(x1,x2,t1;d2); t3=x3^t1; t4=T(x0,t2,t3;1e); t5=T(x3,t3,t4;d8); y = (t1, t2, t4, t5)</td></tr>
+<tr><td>187</td><td><code>012345786a9cdbef</code></td><td>12</td><td>5</td><td><code>0f594c2a18e67db3</code></td><td class="prog">t1=T(x0,x1,x2;56); t2=T(x2,x3,t1;c6); t3=T(x1,t1,t2;78); t4=T(x0,t1,t3;9c); t5=T(x0,x1,x3;78); y = (t2, t3, t4, t5)</td></tr>
+<tr><td>188</td><td><code>0123458a69cd7feb</code></td><td>12</td><td>6</td><td><code>0d9ac61572b8f43e</code></td><td class="prog">t1=T(x0,x1,x2;6c); t2=T(x0,x3,t1;1e); t3=T(x0,x2,t2;92); t4=T(x0,x3,t1;6c); t5=T(x2,t1,t2;72); t6=T(t1,t3,t5;42); y = (t2, t4, t5, t6)</td></tr>
+<tr><td>189</td><td><code>0123456879cebfda</code></td><td>12</td><td>6</td><td><code>0be1ad8f2c479356</code></td><td class="prog">t1=T(x0,x1,x2;9a); t2=T(x0,x3,t1;78); t3=T(x1,x3,t2;36); t4=T(t1,t2,t3;96); t5=T(x1,t3,t4;b4); t6=T(t1,t3,t5;d8); y = (t2, t4, t5, t6)</td></tr>
+<tr><td>190</td><td><code>0123456879bcaefd</code></td><td>11</td><td>5</td><td><code>06754293aefb1dc8</code></td><td class="prog">t1=T(x1,x2,x3;78); t2=T(x0,x2,t1;1e); t3=T(x2,x3,t2;1e); t4=T(t1,t2,t3;9c); t5=T(x3,t2,t4;b4); y = (t1, t3, t4, t5)</td></tr>
+<tr><td>191</td><td><code>0123456879ceafdb</code></td><td>11</td><td>5</td><td><code>0154736ab8fcde92</code></td><td class="prog">t1=T(x0,x1,x2;c6); t2=T(x0,x3,t1;1e); t3=T(x2,x3,t2;78); t4=T(x2,t1,t2;9c); t5=T(x3,t1,t4;b4); y = (t2, t3, t4, t5)</td></tr>
+<tr><td>192</td><td><code>0123456879bcfead</code></td><td>10</td><td>5</td><td><code>0a9857dc32461bfe</code></td><td class="prog">t1=T(x1,x2,x3;d2); t2=T(x0,x2,t1;4e); t3=T(x0,x3,t1;d8); t4=T(x1,x2,x3;e4); t5=T(t1,t3,t4;b4); y = (t2, t3, t4, t5)</td></tr>
+<tr><td>193</td><td><code>0123456879bcefda</code></td><td>10</td><td>5</td><td><code>0ac64e38d5f7192b</code></td><td class="prog">t1=T(x0,x1,x2;78); t2=T(x0,x3,t1;c6); t3=T(x1,t1,t2;e4); t4=T(x1,x2,x3;36); t5=T(x0,x2,t4;d2); y = (t2, t3, t4, t5)</td></tr>
+<tr><td>194</td><td><code>012345786abcde9f</code></td><td>12</td><td>6</td><td><code>08bf1a2d5e49c736</code></td><td class="prog">t1=T(x0,x2,x3;86); t2=x1^t1; t3=T(x3,t1,t2;d6); t4=T(x2,t1,t3;92); t5=T(x0,t3,t4;c4); t6=T(x0,t1,t3;32); y = (t2, t4, t5, t6)</td></tr>
+<tr><td>195</td><td><code>0123457869acfbde</code></td><td>13</td><td>6</td><td><code>04578c9e6dbfa213</code></td><td class="prog">t1=T(x0,x1,x3;ac); t2=T(x1,x2,t1;b2); t3=T(x2,x3,t2;e6); t4=T(x0,x1,t3;e6); t5=T(x0,x2,t3;72); t6=T(x2,x3,t1;78); y = (t2, t4, t5, t6)</td></tr>
+<tr><td>196</td><td><code>0123458a6bc7dfe9</code></td><td>13</td><td>6</td><td><code>023ac68de475b1f9</code></td><td class="prog">t1=T(x0,x1,x2;a6); t2=T(x1,x3,t1;e8); t3=T(x0,x3,t2;1e); t4=T(x0,t1,t3;98); t5=T(x2,x3,t1;6c); t6=T(x1,t4,t5;36); y = (t2, t3, t5, t6)</td></tr>
+<tr><td>197</td><td><code>012345786ac9bfde</code></td><td>12</td><td>6</td><td><code>0a84fec391d576b2</code></td><td class="prog">t1=T(x0,x1,x3;1e); t2=T(x2,x3,t1;9c); t3=T(x0,x1,t2;d8); t4=T(x1,x2,t3;8e); t5=T(x1,x2,t3;6c); t6=T(t1,t3,t4;d2); y = (t2, t4, t5, t6)</td></tr>
+<tr><td>198</td><td><code>012345786a9cbfed</code></td><td>12</td><td>6</td><td><code>0c972a58e6f4b3d1</code></td><td class="prog">t1=T(x0,x1,x3;6a); t2=T(x1,x2,x3;98); t3=T(x0,x1,t2;ae); t4=T(x1,x2,t1;2e); t5=T(x0,x2,t4;36); t6=T(x0,x3,t2;1e); y = (t3, t4, t5, t6)</td></tr>
+<tr><td>199</td><td><code>012345786ac9fbed</code></td><td>12</td><td>6</td><td><code>0147cdf2635a98eb</code></td><td class="prog">t1=T(x1,x2,x3;c2); t2=T(x0,x3,t1;96); t3=T(x0,x1,t1;ea); t4=T(x1,x2,x3;74); t5=T(t2,t3,t4;a6); t6=T(x2,t4,t5;b4); y = (t2, t3, t5, t6)</td></tr>
+<tr><td>200</td><td><code>0123457869acebfd</code></td><td>12</td><td>6</td><td><code>02f871e3db95ca64</code></td><td class="prog">t1=T(x0,x1,x3;a6); t2=T(x0,x1,t1;96); t3=T(x2,x3,t1;1e); t4=T(t1,t2,t3;36); t5=T(x0,t1,t4;4e); t6=T(x1,t1,t4;9c); y = (t3, t4, t5, t6)</td></tr>
+<tr><td>201</td><td><code>0123457869bceafd</code></td><td>11</td><td>5</td><td><code>08da253be7f64c19</code></td><td class="prog">t1=T(x1,x2,x3;36); t2=T(x0,x1,t1;6c); t3=T(x3,t1,t2;c6); t4=T(x3,t1,t2;d8); t5=T(x0,t1,t4;78); y = (t2, t3, t4, t5)</td></tr>
+<tr><td>202</td><td><code>012345786aced9fb</code></td><td>11</td><td>5</td><td><code>0c1b7dea4862f953</code></td><td class="prog">t1=T(x1,x2,x3;9c); t2=T(x0,x3,t1;36); t3=T(x0,x1,t1;c6); t4=T(x0,x3,t3;1e); t5=T(x0,t2,t3;d2); y = (t1, t3, t4, t5)</td></tr>
+<tr><td>203</td><td><code>012345786abc9efd</code></td><td>11</td><td>5</td><td><code>03651cf2487adbe9</code></td><td class="prog">t1=T(x0,x1,x3;f2); t2=T(x2,x3,t1;96); t3=T(x0,x1,t2;6c); t4=T(x0,x3,t3;1e); t5=T(x2,x3,t4;e4); y = (t2, t3, t4, t5)</td></tr>
+<tr><td>204</td><td><code>012345786a9cbdfe</code></td><td>11</td><td>5</td><td><code>0cfd136248ea5b79</code></td><td class="prog">t1=T(x1,x2,x3;b8); t2=T(x1,x2,x3;9c); t3=T(x0,x1,t2;6c); t4=T(x0,x3,t3;1e); t5=T(x0,x2,t1;b2); y = (t2, t3, t4, t5)</td></tr>
+<tr><td>205</td><td><code>012345786ac9bfed</code></td><td>11</td><td>5</td><td><code>0cd126734a8ebf95</code></td><td class="prog">t1=T(x1,x2,x3;d8); t2=T(x1,x3,t1;c4); t3=T(x0,x2,t2;64); t4=T(x0,x1,t2;96); t5=T(x3,t3,t4;d2); y = (t1, t3, t4, t5)</td></tr>
+<tr><td>206</td><td><code>012345786abcf9de</code></td><td>11</td><td>5</td><td><code>03c7abef25164d98</code></td><td class="prog">t1=T(x0,x1,x3;78); t2=T(x1,x3,t1;e4); t3=T(x2,x3,t1;36); t4=T(x1,x3,t3;b4); t5=T(x1,x2,t2;d4); y = (t1, t3, t4, t5)</td></tr>
+<tr><td>207</td><td><code>012345786a9cebdf</code></td><td>11</td><td>5</td><td><code>0e7f586d4cb193a2</code></td><td class="prog">t1=T(x0,x2,x3;9c); t2=T(x1,x2,t1;78); t3=T(x0,t1,t2;c6); t4=T(x3,t2,t3;1e); t5=T(x0,x3,t4;b4); y = (t2, t3, t4, t5)</td></tr>
+<tr><td>208</td><td><code>012345786a9cfbed</code></td><td>11</td><td>5</td><td><code>0298135bc6e4d7af</code></td><td class="prog">t1=~x0&amp;x1; t2=T(x2,x3,t1;72); t3=T(x0,x1,t2;b4); t4=T(x2,x3,t1;6c); t5=T(x1,t3,t4;d2); y = (t2, t3, t4, t5)</td></tr>
+<tr><td>209</td><td><code>012345786a9cfdeb</code></td><td>12</td><td>5</td><td><code>0435d7269b1fca8e</code></td><td class="prog">t1=T(x1,x2,x3;36); t2=T(x0,x3,t1;c6); t3=T(x0,x2,t2;e6); t4=T(x0,x1,t2;d2); t5=T(x1,x3,t2;8e); y = (t1, t3, t4, t5)</td></tr>
+<tr><td>210</td><td><code>0123457869acdebf</code></td><td>12</td><td>5</td><td><code>01cfab2967e354d8</code></td><td class="prog">t1=T(x0,x2,x3;78); t2=T(x1,x3,t1;6c); t3=T(x2,x3,t2;1e); t4=T(x1,t2,t3;9c); t5=T(x1,t3,t4;b4); y = (t1, t3, t4, t5)</td></tr>
+<tr><td>211</td><td><code>0123457869acdfeb</code></td><td>12</td><td>5</td><td><code>0f3c47b9e8ad6521</code></td><td class="prog">t1=T(x0,x1,x3;64); t2=T(x0,x2,t1;da); t3=T(x0,x1,x3;1e); t4=T(x1,x2,t3;1e); t5=T(x2,x3,t4;1e); y = (t2, t3, t4, t5)</td></tr>
+<tr><td>212</td><td><code>012345687abc9fde</code></td><td>12</td><td>6</td><td><code>09c7146b2afed538</code></td><td class="prog">t1=T(x0,x1,x3;58); t2=T(x1,x2,t1;a6); t3=T(x2,x3,t1;14); t4=T(x1,t2,t3;62); t5=T(x1,x2,t3;b4); t6=T(x0,t3,t5;d2); y = (t2, t4, t5, t6)</td></tr>
+<tr><td>213</td><td><code>012345687abce9fd</code></td><td>11</td><td>5</td><td><code>0cf26a78d5e31b49</code></td><td class="prog">t1=T(x0,x1,x3;a6); t2=T(x0,x2,t1;c6); t3=T(x1,x2,t2;78); t4=T(x0,t2,t3;1e); t5=T(t1,t2,t4;c6); y = (t1, t3, t4, t5)</td></tr>
+<tr><td>214</td><td><code>012345687abcefd9</code></td><td>11</td><td>5</td><td><code>017a63bef49c52d8</code></td><td class="prog">t1=T(x0,x2,x3;6c); t2=T(x0,x1,x3;1e); t3=T(x1,x3,t1;36); t4=T(t1,t2,t3;78); t5=T(x1,t1,t4;d2); y = (t2, t3, t4, t5)</td></tr>
+<tr><td>215</td><td><code>012345896abcfd7e</code></td><td>9</td><td>4</td><td><code>01b4897cefad2365</code></td><td class="prog">t1=T(x0,x1,x3;b4); t2=T(x1,x3,t1;6c); t3=T(x1,x2,t2;d2); t4=T(x2,x3,t2;1e); y = (t1, t2, t3, t4)</td></tr>
+<tr><td>216</td><td><code>012345896acf7bde</code></td><td>9</td><td>4</td><td><code>023dba85ce9f1647</code></td><td class="prog">t1=T(x0,x1,x2;c6); t2=T(x0,x3,t1;d2); t3=T(x0,x3,t1;e4); t4=T(x2,x3,t3;1e); y = (t1, t2, t3, t4)</td></tr>
+<tr><td>217</td><td><code>0123457869acbedf</code></td><td>12</td><td>5</td><td><code>0d129c5a7f3b6e48</code></td><td class="prog">t1=T(x0,x1,x2;b4); t2=T(x2,x3,t1;1e); t3=T(x1,x3,t2;9c); t4=T(x1,t1,t3;1e); t5=T(t1,t2,t4;b4); y = (t2, t3, t4, t5)</td></tr>
+<tr><td>218</td><td><code>012345786abcdef9</code></td><td>9</td><td>4</td><td><code>08c97f346e2b5d1a</code></td><td class="prog">t1=T(x0,x1,x2;6a); t2=T(x2,x3,t1;6c); t3=T(x1,t1,t2;1e); t4=T(x0,x1,t3;78); y = (t1, t2, t3, t4)</td></tr>
+<tr><td>219</td><td><code>012345786a9cbefd</code></td><td>10</td><td>4</td><td><code>0891be2f4c735a6d</code></td><td class="prog">t1=T(x0,x1,x2;c6); t2=T(x2,x3,t1;78); t3=T(x0,x3,t2;6c); t4=T(x0,t1,t3;b4); y = (t1, t2, t3, t4)</td></tr>
+<tr><td>220</td><td><code>0123456879acbefd</code></td><td>12</td><td>6</td><td><code>02579edcb4138af6</code></td><td class="prog">t1=T(x1,x2,x3;c6); t2=T(x0,x1,t1;4e); t3=T(x1,x3,t2;36); t4=T(x0,t1,t3;74); t5=T(x1,x2,t3;e6); t6=T(x3,t1,t2;9c); y = (t2, t4, t5, t6)</td></tr>
+<tr><td>221</td><td><code>0123456879acfbde</code></td><td>11</td><td>5</td><td><code>0bc4d5382f7a19e6</code></td><td class="prog">t1=T(x1,x2,x3;9c); t2=T(x0,x1,t1;36); t3=T(x3,t1,t2;72); t4=T(x3,t1,t2;6c); t5=T(x0,t1,t4;78); y = (t2, t3, t4, t5)</td></tr>
+<tr><td>222</td><td><code>0123456879acdefb</code></td><td>11</td><td>5</td><td><code>0127c9af38de456b</code></td><td class="prog">t1=T(x0,x2,x3;d2); t2=T(x0,x1,t1;c6); t3=T(x3,t1,t2;86); t4=T(x1,x2,t3;54); t5=T(x2,x3,t3;b4); y = (t1, t2, t4, t5)</td></tr>
+<tr><td>223</td><td><code>012345786a9cfbde</code></td><td>12</td><td>6</td><td><code>0462f5138cad97eb</code></td><td class="prog">t1=T(x1,x2,x3;6c); t2=T(x0,x1,t1;c6); t3=T(x0,x2,t1;e8); t4=T(x3,t1,t2;6a); t5=T(x0,t2,t4;78); t6=T(x1,x3,t4;c6); y = (t3, t4, t5, t6)</td></tr>
+<tr><td>224</td><td><code>0123457869acedbf</code></td><td>13</td><td>6</td><td><code>0891d6e7c5b4f2a3</code></td><td class="prog">t1=T(x0,x2,x3;86); t2=T(x1,x3,t1;96); t3=T(x1,x2,t2;e4); t4=T(x2,t1,t3;b8); t5=T(x2,x3,t3;74); t6=T(x0,t3,t5;1e); y = (t2, t4, t5, t6)</td></tr>
+<tr><td>225</td><td><code>0123456879bceafd</code></td><td>12</td><td>6</td><td><code>05278da4c96f1e3b</code></td><td class="prog">t1=T(x0,x1,x2;9a); t2=T(x0,x3,t1;96); t3=T(x0,x2,t2;b4); t4=T(x0,x1,t3;9c); t5=T(x3,t1,t2;36); t6=T(t2,t4,t5;78); y = (t3, t4, t5, t6)</td></tr>
+<tr><td>226</td><td><code>0123456879ceafbd</code></td><td>12</td><td>6</td><td><code>0ed1a632bfc89745</code></td><td class="prog">t1=T(x0,x1,x2;bc); t2=T(x0,x3,t1;96); t3=T(x2,x3,t1;9e); t4=T(x1,t1,t3;4e); t5=T(x1,t1,t4;48); t6=T(x2,t1,t3;3a); y = (t2, t4, t5, t6)</td></tr>
+<tr><td>227</td><td><code>012345786a9cefdb</code></td><td>10</td><td>4</td><td><code>0c1d362784fb9ea5</code></td><td class="prog">t1=T(x0,x1,x2;c6); t2=T(x2,x3,t1;78); t3=T(x0,x2,t2;d2); t4=T(x3,t2,t3;d2); y = (t1, t2, t3, t4)</td></tr>
+<tr><td>228</td><td><code>0123456879bcdefa</code></td><td>13</td><td>6</td><td><code>02468afe1b3795cd</code></td><td class="prog">t1=T(x0,x1,x2;5c); t2=T(x2,x3,t1;6c); t3=T(x0,t1,t2;d8); t4=T(x0,x1,t2;28); t5=T(x1,x2,t4;d8); t6=T(x1,x2,t4;c6); y = (t2, t3, t5, t6)</td></tr>
+<tr><td>229</td><td><code>0123456879bcefad</code></td><td>11</td><td>5</td><td><code>0b29daf46781c3e5</code></td><td class="prog">t1=T(x0,x2,x3;e2); t2=T(x0,x2,x3;b4); t3=T(x0,x1,t1;36); t4=T(x1,x2,t1;c6); t5=T(t1,t2,t4;1e); y = (t2, t3, t4, t5)</td></tr>
+<tr><td>230</td><td><code>0123456879acdebf</code></td><td>11</td><td>5</td><td><code>0dfe1a3c957b6284</code></td><td class="prog">t1=T(x0,x1,x2;b4); t2=T(x2,x3,t1;1e); t3=T(x1,x2,t2;b4); t4=T(t1,t2,t3;d2); t5=T(x3,t1,t4;1e); y = (t2, t3, t4, t5)</td></tr>
+<tr><td>231</td><td><code>012345687a9cfbde</code></td><td>11</td><td>5</td><td><code>0a2e78d53b916fc4</code></td><td class="prog">t1=T(x0,x1,x2;9a); t2=T(x2,x3,t1;6c); t3=T(x1,t1,t2;1e); t4=T(x0,t1,t3;6c); t5=T(x0,x1,t3;b4); y = (t2, t3, t4, t5)</td></tr>
+<tr><td>232</td><td><code>012345786acdb9ef</code></td><td>11</td><td>5</td><td><code>0d27ac8e15f3694b</code></td><td class="prog">t1=T(x0,x2,x3;b2); t2=T(x0,x1,x2;c6); t3=T(x1,x2,x3;56); t4=T(x0,x3,t3;b4); t5=T(x2,t3,t4;d2); y = (t1, t2, t4, t5)</td></tr>
+<tr><td>233</td><td><code>0123458967ceafdb</code></td><td>11</td><td>5</td><td><code>09a3feb278165cd4</code></td><td class="prog">t1=T(x0,x2,x3;1e); t2=T(x1,x3,t1;78); t3=T(x2,x3,t2;3a); t4=T(x2,x3,t2;d8); t5=T(x0,t2,t4;36); y = (t1, t3, t4, t5)</td></tr>
+<tr><td>234</td><td><code>0123458967cebfda</code></td><td>12</td><td>5</td><td><code>0a92d64e57f83b1c</code></td><td class="prog">t1=T(x0,x1,x2;c6); t2=T(x0,x3,t1;4e); t3=T(x0,x3,t1;78); t4=T(x2,x3,t2;78); t5=T(t1,t3,t4;b4); y = (t2, t3, t4, t5)</td></tr>
+<tr><td>235</td><td><code>012345687a9cdfbe</code></td><td>10</td><td>5</td><td><code>0145c73869daef2b</code></td><td class="prog">t1=T(x1,x2,x3;6c); t2=T(x0,x1,t1;78); t3=T(x2,x3,t2;e4); t4=T(x1,x2,t3;1e); t5=T(x3,t1,t2;e4); y = (t2, t3, t4, t5)</td></tr>
+<tr><td>236</td><td><code>012345687abc9efd</code></td><td>10</td><td>5</td><td><code>014dabc958fe2367</code></td><td class="prog">t1=T(x0,x2,x3;d2); t2=T(x1,x2,x3;ac); t3=T(x1,x3,t1;28); t4=T(x1,x2,t3;72); t5=T(x2,x3,t3;36); y = (t1, t2, t4, t5)</td></tr>
+<tr><td>237</td><td><code>012345786abcfd9e</code></td><td>11</td><td>5</td><td><code>038b2d9a47fec156</code></td><td class="prog">t1=T(x1,x2,x3;e4); t2=T(x0,x1,t1;78); t3=T(x2,t1,t2;4e); t4=T(x0,x3,t3;9c); t5=T(x1,x2,t4;78); y = (t2, t3, t4, t5)</td></tr>
+<tr><td>238</td><td><code>0123458967ceafbd</code></td><td>12</td><td>5</td><td><code>0efd572431b96c8a</code></td><td class="prog">t1=T(x1,x2,x3;36); t2=T(x1,x2,x3;b6); t3=T(x0,x2,t2;96); t4=T(x0,x3,t2;76); t5=T(x0,x1,t2;98); y = (t1, t3, t4, t5)</td></tr>
+<tr><td>239</td><td><code>0123457869bcdefa</code></td><td>11</td><td>5</td><td><code>021357e4dfac9b68</code></td><td class="prog">t1=T(x1,x2,x3;1e); t2=T(x0,x1,t1;b4); t3=T(x0,t1,t2;94); t4=T(x2,x3,t3;78); t5=T(x3,t3,t4;d2); y = (t1, t2, t4, t5)</td></tr>
+<tr><td>240</td><td><code>0123456879acdfbe</code></td><td>11</td><td>5</td><td><code>0a31fd75ec24b968</code></td><td class="prog">t1=T(x1,x2,x3;5c); t2=T(x0,x3,t1;1e); t3=T(x1,x3,t2;4e); t4=T(x2,x3,t3;78); t5=T(x1,t3,t4;4e); y = (t1, t2, t4, t5)</td></tr>
+<tr><td>241</td><td><code>012345687abcdef9</code></td><td>11</td><td>5</td><td><code>027546a839f1cebd</code></td><td class="prog">t1=T(x1,x2,x3;b2); t2=T(x0,x1,t1;1e); t3=T(x1,x3,t2;b4); t4=T(x1,x2,t3;6c); t5=T(x3,t3,t4;e4); y = (t1, t2, t4, t5)</td></tr>
+<tr><td>242</td><td><code>012345687a9cbefd</code></td><td>11</td><td>5</td><td><code>06b8179e4cfa53d2</code></td><td class="prog">t1=T(x0,x1,x2;2e); t2=T(x0,x1,x3;6c); t3=T(x0,x2,t2;d2); t4=T(x0,x3,t3;6c); t5=T(x1,x2,t2;b2); y = (t1, t3, t4, t5)</td></tr>
+<tr><td>243</td><td><code>0123457869cdefba</code></td><td>9</td><td>4</td><td><code>0f57de68439b12ac</code></td><td class="prog">t1=T(x0,x1,x2;56); t2=T(x0,x1,t1;b4); t3=T(x3,t1,t2;1e); t4=T(x1,x3,t3;d2); y = (t1, t2, t3, t4)</td></tr>
+<tr><td>244</td><td><code>0123456879cdefba</code></td><td>10</td><td>5</td><td><code>04739dfb8ce26a51</code></td><td class="prog">t1=T(x0,x1,x2;60); t2=T(x1,x2,x3;d4); t3=T(x1,x2,x3;78); t4=T(x0,x1,t3;1e); t5=T(x2,x3,t1;b4); y = (t2, t3, t4, t5)</td></tr>
+<tr><td>245</td><td><code>0123458a69cefbd7</code></td><td>12</td><td>5</td><td><code>061fae9dc27584b3</code></td><td class="prog">t1=T(x1,x2,x3;a4); t2=T(x0,x2,t1;9a); t3=T(x0,x1,x2;6a); t4=T(x0,x3,t3;b4); t5=T(t2,t3,t4;c6); y = (x1, t2, t4, t5)</td></tr>
+<tr><td>246</td><td><code>0123458a69b7cefd</code></td><td>10</td><td>5</td><td><code>0eac26845b317f9d</code></td><td class="prog">t1=T(x0,x1,x3;52); t2=T(x0,x1,x2;36); t3=T(x0,x2,t1;ea); t4=T(x0,x2,x3;4e); t5=T(t2,t3,t4;56); y = (x3, t2, t3, t5)</td></tr>
+<tr><td>247</td><td><code>0123458a69b7cfde</code></td><td>11</td><td>5</td><td><code>02a6e84c13d597bf</code></td><td class="prog">t1=T(x1,x2,x3;94); t2=T(x0,x1,t1;9a); t3=T(x0,x1,x2;2c); t4=T(x1,t1,t3;76); t5=T(x2,t3,t4;7c); y = (x3, t2, t4, t5)</td></tr>
+<tr><td>248</td><td><code>0123458a67b9cfde</code></td><td>9</td><td>4</td><td><code>042351fe8ca97bd6</code></td><td class="prog">t1=T(x0,x1,x2;6a); t2=T(x1,x3,t1;78); t3=x0^t1; t4=T(x3,t2,t3;78); y = (t1, t2, t3, t4)</td></tr>
+<tr><td>249</td><td><code>012345768acf9bed</code></td><td>9</td><td>4</td><td><code>085b4c9fa2d36e71</code></td><td class="prog">t1=T(x0,x2,x3;d2); t2=T(x1,x3,t1;6c); t3=T(x1,x2,t2;9c); t4=T(x2,t1,t3;9c); y = (x1, t2, t3, t4)</td></tr>
+<tr><td>250</td><td><code>0123458a6b97cfde</code></td><td>10</td><td>4</td><td><code>0cd1aebf24938675</code></td><td class="prog">t1=T(x0,x1,x3;78); t2=T(x2,x3,t1;b4); t3=T(x1,t1,t2;9c); t4=T(x3,t2,t3;1e); y = (x1, t2, t3, t4)</td></tr>
+<tr><td>251</td><td><code>012345896ab7cfde</code></td><td>10</td><td>4</td><td><code>02684acedb75139f</code></td><td class="prog">t1=T(x0,x1,x2;b4); t2=T(x1,x2,x3;96); t3=T(x1,t1,t2;d2); t4=T(x3,t2,t3;c6); y = (x3, t1, t3, t4)</td></tr>
+<tr><td>252</td><td><code>0123458a6c7dfeb9</code></td><td>10</td><td>4</td><td><code>075a6b1493cedf28</code></td><td class="prog">t1=T(x0,x1,x3;36); t2=T(x0,x2,t1;b4); t3=T(x2,x3,t1;96); t4=T(x3,t2,t3;b4); y = (t1, t2, t3, t4)</td></tr>
+<tr><td>253</td><td><code>012345896acefdb7</code></td><td>7</td><td>3</td><td><code>0ac4db15286e793f</code></td><td class="prog">t1=T(x0,x1,x3;9a); t2=T(x0,x1,x2;c6); t3=T(x0,t1,t2;d2); y = (x2, t1, t2, t3)</td></tr>
+<tr><td>254</td><td><code>012345768acf9bde</code></td><td>7</td><td>3</td><td><code>04c8a6e253db79f1</code></td><td class="prog">t1=T(x0,x2,x3;6c); t2=T(x0,x1,x3;1e); t3=T(x1,x2,t2;b4); y = (x3, t1, t2, t3)</td></tr>
+<tr><td>255</td><td><code>012345768ace9bfd</code></td><td>8</td><td>3</td><td><code>018bc54fe7a9236d</code></td><td class="prog">t1=T(x0,x1,x3;6a); t2=T(x1,x2,x3;c6); t3=T(x0,x1,t2;c6); y = (x0, t1, t2, t3)</td></tr>
+<tr><td>256</td><td><code>012345896ab7cefd</code></td><td>8</td><td>3</td><td><code>0ce6a8421d7f395b</code></td><td class="prog">t1=T(x0,x1,x2;c6); t2=T(x0,x2,t1;36); t3=T(x0,x3,t1;d2); y = (x3, t1, t2, t3)</td></tr>
+<tr><td>257</td><td><code>012345896ace7bdf</code></td><td>8</td><td>4</td><td><code>02ce3175894d6fab</code></td><td class="prog">t1=T(x0,x2,x3;e4); t2=T(x0,x2,x3;9c); t3=T(x1,x2,x3;78); t4=T(x3,t1,t3;d2); y = (t1, t2, t3, t4)</td></tr>
+<tr><td>258</td><td><code>012345678aceb9fd</code></td><td>7</td><td>3</td><td><code>0b812fa543c967ed</code></td><td class="prog">t1=T(x0,x1,x2;3a); t2=T(x0,x2,x3;ca); t3=T(x0,x1,x3;9c); y = (x0, t1, t2, t3)</td></tr>
+<tr><td>259</td><td><code>012345786ab9cfde</code></td><td>11</td><td>5</td><td><code>0e938a1b4c5762fd</code></td><td class="prog">t1=T(x0,x1,x2;9a); t2=T(x0,x3,t1;78); t3=T(x2,x3,t1;8e); t4=T(x0,x1,t3;16); t5=T(x3,t1,t4;46); y = (x1, t2, t3, t5)</td></tr>
+<tr><td>260</td><td><code>012345768a9cdefb</code></td><td>11</td><td>5</td><td><code>0615e2fda89bc473</code></td><td class="prog">t1=T(x0,x1,x3;92); t2=T(x0,x2,t1;a6); t3=T(x2,x3,t1;5c); t4=T(x0,x2,t3;9c); t5=T(x3,t3,t4;68); y = (x1, t2, t4, t5)</td></tr>
+<tr><td>261</td><td><code>012345768a9cdebf</code></td><td>9</td><td>4</td><td><code>0b23c169ad87ef45</code></td><td class="prog">t1=T(x0,x1,x3;26); t2=T(x0,x2,t1;9a); t3=T(x0,x2,x3;ac); t4=T(x1,t2,t3;1e); y = (x0, t2, t3, t4)</td></tr>
+<tr><td>262</td><td><code>012345786a9bcefd</code></td><td>9</td><td>4</td><td><code>0c42bf73ea68d159</code></td><td class="prog">t1=T(x0,x1,x2;ea); t2=x3^t1; t3=T(x0,x1,x3;1e); t4=T(x1,t2,t3;1e); y = (x2, t2, t3, t4)</td></tr>
+<tr><td>263</td><td><code>012345768a9cdfeb</code></td><td>9</td><td>4</td><td><code>08e6ca2495f7d3b1</code></td><td class="prog">t1=T(x0,x1,x3;a8); t2=T(x0,x1,x2;6c); t3=T(x2,t1,t2;1e); t4=T(x0,x3,t3;1e); y = (x3, t2, t3, t4)</td></tr>
+<tr><td>264</td><td><code>0123456879cefbda</code></td><td>11</td><td>5</td><td><code>06ea13d942c8f57b</code></td><td class="prog">t1=T(x0,x2,x3;6a); t2=T(x1,x2,x3;68); t3=T(x0,x1,t2;56); t4=T(x0,x1,t1;1e); t5=T(x1,t1,t2;b8); y = (x2, t3, t4, t5)</td></tr>
+<tr><td>265</td><td><code>012345768a9cbfed</code></td><td>10</td><td>5</td><td><code>0e28c6a4d1379fb5</code></td><td class="prog">t1=T(x0,x2,x3;1c); t2=T(x1,x3,t1;26); t3=T(x1,x2,t1;96); t4=T(x0,t2,t3;b4); t5=T(t1,t2,t4;d8); y = (x3, t3, t4, t5)</td></tr>
+<tr><td>266</td><td><code>012345768a9cbfde</code></td><td>7</td><td>3</td><td><code>08396e1fc4752adb</code></td><td class="prog">t1=T(x0,x1,x2;a6); t2=T(x2,x3,t1;6c); t3=T(x0,t1,t2;d2); y = (x1, t1, t2, t3)</td></tr>
+<tr><td>267</td><td><code>012345768a9cbefd</code></td><td>8</td><td>3</td><td><code>082ae4c6197f35db</code></td><td class="prog">t1=T(x0,x1,x2;c6); t2=T(x2,x3,t1;78); t3=T(x0,x2,t2;78); y = (x3, t1, t2, t3)</td></tr>
+<tr><td>268</td><td><code>012345768a9cdfbe</code></td><td>8</td><td>3</td><td><code>01c723e5894b6fad</code></td><td class="prog">t1=T(x0,x1,x2;6a); t2=T(x1,x3,t1;78); t3=T(x0,x3,t2;c6); y = (x0, t1, t2, t3)</td></tr>
+<tr><td>269</td><td><code>0123458967cdefba</code></td><td>9</td><td>4</td><td><code>08432a61cf97edb5</code></td><td class="prog">t1=T(x0,x1,x3;e8); t2=T(x0,x2,t1;6c); t3=T(x0,x1,x3;a6); t4=T(x0,x1,x3;3a); y = (t1, t2, t3, t4)</td></tr>
+<tr><td>270</td><td><code>0123458967cefbda</code></td><td>11</td><td>5</td><td><code>0923cf61547adeb8</code></td><td class="prog">t1=x0^x3; t2=T(x0,x1,x2;6c); t3=T(x1,x2,x3;9e); t4=T(x0,x1,t3;26); t5=T(x0,x2,t3;98); y = (t1, t2, t4, t5)</td></tr>
+<tr><td>271</td><td><code>0123457689ceafbd</code></td><td>11</td><td>4</td><td><code>096b2741a3ef85cd</code></td><td class="prog">t1=T(x0,x1,x3;70); t2=T(x1,x2,x3;36); t3=T(x1,x2,t1;58); t4=T(x2,x3,t1;46); y = (x0, t2, t3, t4)</td></tr>
+<tr><td>272</td><td><code>0123457689ceafdb</code></td><td>11</td><td>5</td><td><code>0dc92b814fa567e3</code></td><td class="prog">t1=T(x0,x1,x2;9c); t2=T(x2,x3,t1;d8); t3=T(x0,x2,t2;c6); t4=T(x3,t1,t3;74); t5=T(x0,t1,t4;9c); y = (x0, t2, t4, t5)</td></tr>
+<tr><td>273</td><td><code>0123456879acdbfe</code></td><td>9</td><td>4</td><td><code>0e681f7d2ac43b59</code></td><td class="prog">t1=T(x0,x1,x3;36); t2=T(x2,x3,t1;36); t3=T(x0,x1,t2;ac); t4=T(x0,x3,t2;78); y = (x2, t1, t3, t4)</td></tr>
+<tr><td>274</td><td><code>0123456879acfedb</code></td><td>9</td><td>4</td><td><code>01ef8549ab6327cd</code></td><td class="prog">t1=T(x1,x2,x3;3a); t2=T(x1,x2,x3;6c); t3=T(x0,x1,t2;6c); t4=T(x3,t2,t3;36); y = (x0, t1, t3, t4)</td></tr>
+<tr><td>275</td><td><code>0123456879acbdfe</code></td><td>10</td><td>4</td><td><code>08d724f5ca196e3b</code></td><td class="prog">t1=T(x1,x2,x3;56); t2=T(x0,x2,t1;6c); t3=T(x1,t1,t2;c6); t4=T(x0,t1,t3;78); y = (x1, t2, t3, t4)</td></tr>
+<tr><td>276</td><td><code>0123456879abcefd</code></td><td>10</td><td>4</td><td><code>0c95841be2f7a63d</code></td><td class="prog">t1=T(x0,x1,x2;6a); t2=T(x2,x3,t1;9c); t3=T(x0,t1,t2;d2); t4=T(x1,t1,t3;36); y = (x1, t2, t3, t4)</td></tr>
+<tr><td>277</td><td><code>0123456789cebfda</code></td><td>11</td><td>5</td><td><code>01a7832d6fc5eb49</code></td><td class="prog">t1=T(x0,x1,x3;e0); t2=T(x0,x1,x2;6c); t3=T(x1,x3,t2;2e); t4=T(x2,x3,t1;6e); t5=T(x2,t1,t2;d6); y = (x0, t3, t4, t5)</td></tr>
+<tr><td>278</td><td><code>0123456789bcaefd</code></td><td>9</td><td>4</td><td><code>0c1d2efb8479a635</code></td><td class="prog">t1=T(x0,x1,x3;78); t2=T(x0,x2,t1;8e); t3=T(x1,x2,t1;6a); t4=T(x3,t1,t3;1e); y = (x1, t2, t3, t4)</td></tr>
+<tr><td>279</td><td><code>012345687ab9defc</code></td><td>9</td><td>4</td><td><code>014589cfe32d67ab</code></td><td class="prog">t1=T(x0,x2,x3;60); t2=T(x1,x3,t1;6c); t3=T(x1,x3,t1;b4); t4=T(x2,x3,t3;78); y = (x0, t2, t3, t4)</td></tr>
+<tr><td>280</td><td><code>0123456789bceafd</code></td><td>10</td><td>5</td><td><code>08e64ca29157f3bd</code></td><td class="prog">t1=T(x0,x2,x3;82); t2=T(x1,x3,t1;5c); t3=T(x1,x2,t2;a8); t4=T(x1,x2,t1;b4); t5=x0^t2; y = (x3, t3, t4, t5)</td></tr>
+<tr><td>281</td><td><code>0123456789acbefd</code></td><td>10</td><td>5</td><td><code>04b58c1deaf96237</code></td><td class="prog">t1=T(x0,x1,x3;2e); t2=T(x2,x3,t1;ca); t3=T(x1,x2,t2;80); t4=T(x0,x3,t3;94); t5=T(x2,x3,t1;1e); y = (x1, t2, t4, t5)</td></tr>
+<tr><td>282</td><td><code>0123456789acdebf</code></td><td>10</td><td>4</td><td><code>0e1f867dc2b34a59</code></td><td class="prog">t1=T(x0,x2,x3;c6); t2=T(x0,x1,t1;78); t3=T(x0,x3,t2;36); t4=T(t1,t2,t3;78); y = (x1, t2, t3, t4)</td></tr>
+<tr><td>283</td><td><code>0123456879cdefab</code></td><td>8</td><td>4</td><td><code>09c54da36781ef2b</code></td><td class="prog">t1=T(x1,x2,x3;ca); t2=T(x0,x1,t1;1c); t3=T(x1,x2,x3;1e); t4=T(x2,x3,t2;6a); y = (x0, t1, t3, t4)</td></tr>
+<tr><td>284</td><td><code>0123456879baefdc</code></td><td>8</td><td>4</td><td><code>083b2a156e7fc4d9</code></td><td class="prog">t1=T(x0,x1,x2;80); t2=T(x1,x2,x3;36); t3=x3^t1; t4=T(x0,t2,t3;d2); y = (x1, t2, t3, t4)</td></tr>
+<tr><td>285</td><td><code>0123456789bcefda</code></td><td>7</td><td>3</td><td><code>024671b5a8ecf93d</code></td><td class="prog">t1=T(x0,x2,x3;1e); t2=T(x1,x2,t1;78); t3=T(x1,x3,t2;9c); y = (x2, t1, t2, t3)</td></tr>
+<tr><td>286</td><td><code>0123456879abdefc</code></td><td>8</td><td>4</td><td><code>04ae26c83759bfd1</code></td><td class="prog">t1=T(x1,x2,x3;1e); t2=T(x0,x1,t1;b4); t3=T(x3,t1,t2;1c); t4=x2^t3; y = (x3, t1, t2, t4)</td></tr>
+<tr><td>287</td><td><code>0123456789acdefb</code></td><td>8</td><td>4</td><td><code>0e4a86c2135b7df9</code></td><td class="prog">t1=T(x0,x2,x3;78); t2=T(x0,x1,x3;2c); t3=T(x1,t1,t2;a6); t4=T(x2,t1,t2;b4); y = (x3, t1, t3, t4)</td></tr>
+<tr><td>288</td><td><code>0123458967cdefab</code></td><td>7</td><td>3</td><td><code>042eca86153fdb97</code></td><td class="prog">t1=T(x0,x1,x2;e4); t2=T(x0,x1,x2;d2); t3=T(x0,x1,x2;6a); y = (x3, t1, t2, t3)</td></tr>
+<tr><td>289</td><td><code>0123457689cdefba</code></td><td>7</td><td>3</td><td><code>028a6ce41f9753db</code></td><td class="prog">t1=T(x0,x2,x3;b4); t2=T(x0,x2,x3;6c); t3=T(x0,x1,t2;6c); y = (x3, t1, t2, t3)</td></tr>
+<tr><td>290</td><td><code>0123456789cdefba</code></td><td>7</td><td>3</td><td><code>0e862ca4fb731d95</code></td><td class="prog">t1=T(x0,x2,x3;36); t2=T(x0,x3,t1;78); t3=T(x0,x1,t2;36); y = (x3, t1, t2, t3)</td></tr>
+<tr><td>291</td><td><code>012345768a9bcfed</code></td><td>8</td><td>4</td><td><code>01458dc923af6be7</code></td><td class="prog">t1=T(x0,x2,x3;b8); t2=T(x0,x1,x3;78); t3=T(x1,t1,t2;d6); t4=T(x2,t1,t2;b6); y = (x0, x3, t3, t4)</td></tr>
+<tr><td>292</td><td><code>012345768a9bcefd</code></td><td>6</td><td>2</td><td><code>0185cd4923af67eb</code></td><td class="prog">t1=T(x0,x1,x2;6a); t2=T(x1,x3,t1;d2); y = (x0, x3, t1, t2)</td></tr>
+<tr><td>293</td><td><code>0123456789cefbda</code></td><td>9</td><td>4</td><td><code>04d18c95263baef7</code></td><td class="prog">t1=T(x0,x2,x3;36); t2=T(x0,x3,t1;78); t3=T(x0,x1,t1;74); t4=T(x1,x2,t2;5c); y = (x1, x3, t3, t4)</td></tr>
+<tr><td>294</td><td><code>0123456789acbdfe</code></td><td>7</td><td>3</td><td><code>01c98d45a76b23ef</code></td><td class="prog">t1=T(x1,x2,x3;36); t2=T(x0,x1,t1;6c); t3=T(x3,t1,t2;6c); y = (x0, x3, t2, t3)</td></tr>
+<tr><td>295</td><td><code>0123456789acdbfe</code></td><td>6</td><td>3</td><td><code>01452b67cd89a3ef</code></td><td class="prog">t1=T(x0,x1,x2;20); t2=T(x1,x2,x3;d2); t3=x3^t1; y = (x0, x2, t2, t3)</td></tr>
+<tr><td>296</td><td><code>0123456789abcefd</code></td><td>7</td><td>3</td><td><code>058923abc14def67</code></td><td class="prog">t1=~x2&amp;x0; t2=T(x1,x3,t1;c6); t3=T(x1,t1,t2;d2); y = (x0, x2, t2, t3)</td></tr>
+<tr><td>297</td><td><code>0123456789baefdc</code></td><td>5</td><td>2</td><td><code>01c9458d2be36fa7</code></td><td class="prog">t1=T(x0,x1,x2;a6); t2=T(x0,x1,x3;6c); y = (x0, x3, t1, t2)</td></tr>
+<tr><td>298</td><td><code>0123456789cdefab</code></td><td>5</td><td>2</td><td><code>0985cd412ba7ef63</code></td><td class="prog">t1=T(x0,x1,x2;6a); t2=T(x0,x1,t1;36); y = (x0, x3, t1, t2)</td></tr>
+<tr><td>299</td><td><code>0123456789abdefc</code></td><td>5</td><td>2</td><td><code>01e34527896bcdaf</code></td><td class="prog">t1=T(x0,x1,x2;a6); t2=T(x2,x3,t1;c6); y = (x0, x1, t1, t2)</td></tr>
+<tr><td>300</td><td><code>0123456789abcdfe</code></td><td>4</td><td>2</td><td><code>01234def89abc567</code></td><td class="prog">t1=T(x0,x1,x2;bc); t2=T(x2,x3,t1;6c); y = (x0, x1, x2, t2)</td></tr>
+<tr><td>301</td><td><code>0123456789abdcfe</code></td><td>3</td><td>1</td><td><code>08192a3b4cd56ef7</code></td><td class="prog">t1=T(x0,x1,x3;78); y = (x1, x2, x3, t1)</td></tr>
+<tr><td>302</td><td><code>0123456789abcdef</code></td><td>0</td><td>0</td><td><code>0123456789abcdef</code></td><td class="prog">y = (x0, x1, x2, x3)</td></tr>
+</table>
+</div>
+
+<h2>Appendix D: search details</h2>
+
+<p>This appendix specifies the searches in enough detail to reimplement them.
+Everything works on truth tables, so nothing depends on an instruction set
+beyond the definitions in D.1.</p>
+
+<h3>D.1 Conventions</h3>
+
+<ul>
+<li><b>Truth tables.</b> A function of the input
+x&nbsp;=&nbsp;x0&nbsp;+&nbsp;2x1&nbsp;+&nbsp;4x2&nbsp;+&nbsp;8x3 is a 16-bit
+integer whose bit x is its value. The inputs are x0&nbsp;=&nbsp;0xaaaa,
+x1&nbsp;=&nbsp;0xcccc, x2&nbsp;=&nbsp;0xf0f0, x3&nbsp;=&nbsp;0xff00. An S-box
+is given as S(0)..S(15), and output j is the table of bit j of S(x).</li>
+<li><b>Gates.</b> Bit t of <code>T(a, b, c; imm)</code> is bit
+4a<sub>t</sub>&nbsp;+&nbsp;2b<sub>t</sub>&nbsp;+&nbsp;c<sub>t</sub> of imm, as
+in <code>vpternlogd</code> with a as its first operand. The gate depends on a
+if flipping bit 2 of the index changes imm for some index, and likewise on b
+(bit 1) and c (bit 0).</li>
+<li><b>Normalisation.</b> norm(v) is v if bit 0 of v is 0, else ~v.
+Complementing a gate's result is <code>imm ^= 0xff</code>, and complementing
+an operand permutes imm (flips one index bit), so programs can be searched on
+normalised values and the polarities fixed afterwards.</li>
+<li><b>Atoms.</b> For values a, b, c the eight atoms are
+m<sub>p</sub>&nbsp;=&nbsp;(a or ~a)&nbsp;&amp;&nbsp;(b or ~b)&nbsp;&amp;&nbsp;(c or ~c),
+taking a when bit 2 of p is set, b for bit 1 and c for bit 0. A table t is a
+function of (a, b, c) iff every atom is inside t or disjoint from it. The
+normalised functions of a triple are the unions of non-empty sets of the
+non-empty atoms that do not contain row 0. Such a function depends on a iff
+for some p without bit 2 both m<sub>p</sub> and m<sub>p|4</sub> are non-empty
+and it contains exactly one of them; likewise for b and c.</li>
+<li><b>Native gate.</b> A gate that depends on exactly two operands p, q and
+computes, on actual (not normalised) values, a function F(p, q) with
+F(0,&nbsp;0)&nbsp;=&nbsp;0: and, or, xor, ~p&amp;q or p&amp;~q.</li>
+<li><b>Depth and objective.</b> Input i has depth A[i], and a gate is one
+deeper than the deepest operand it depends on. The objective is
+max<sub>j</sub>(depth(y<sub>j</sub>)&nbsp;+&nbsp;T[j]&nbsp;+&nbsp;P[j]) with
+P[j]&nbsp;=&nbsp;1 if folding is on and y<sub>j</sub> is a gate that is not
+native, else 0. Encryption: A&nbsp;=&nbsp;(3,0,3,1), T&nbsp;=&nbsp;(2,1,2,0),
+no folding. Decryption: A&nbsp;=&nbsp;(0,0,0,1), T&nbsp;=&nbsp;(1,0,0,0),
+folding.</li>
+</ul>
+
+<h3>D.2 SAT instance for k gates</h3>
+
+<p>Nodes 0..3 are the inputs and node n&nbsp;=&nbsp;4&nbsp;+&nbsp;g is gate g.
+Variables v<sub>n,t</sub> hold bit t of the normalised value of node n
+(constants for the inputs). For gate g:</p>
+
+<ul>
+<li>selectors a<sub>x</sub> (x&nbsp;=&nbsp;0..n&minus;3), b<sub>x</sub>
+(1..n&minus;2) and c<sub>x</sub> (2..n&minus;1), exactly one true per slot
+(one clause and pairwise exclusions), with &not;a<sub>x</sub>&nbsp;&or;&nbsp;&not;b<sub>y</sub>
+and &not;b<sub>x</sub>&nbsp;&or;&nbsp;&not;c<sub>y</sub> for y&nbsp;&le;&nbsp;x,
+so the operands are distinct and increasing;</li>
+<li>operand values o<sub>s,t</sub> per slot s:
+&not;s<sub>x</sub>&nbsp;&or;&nbsp;&not;v<sub>x,t</sub>&nbsp;&or;&nbsp;o<sub>s,t</sub> and
+&not;s<sub>x</sub>&nbsp;&or;&nbsp;v<sub>x,t</sub>&nbsp;&or;&nbsp;&not;o<sub>s,t</sub>;</li>
+<li>eight variables i<sub>0..7</sub> for imm, and for each row t and index p
+two clauses: if (o<sub>a,t</sub>, o<sub>b,t</sub>, o<sub>c,t</sub>) are the
+bits of p, then v<sub>n,t</sub>&nbsp;=&nbsp;i<sub>p</sub> (16 clauses per
+row);</li>
+<li>v<sub>n,0</sub> false and v<sub>n,1</sub>&nbsp;&or;&nbsp;&hellip;&nbsp;&or;&nbsp;v<sub>n,15</sub>;
+for each input, one clause over rows 1..15 saying that the gate differs from
+it; for each earlier gate m, variables d<sub>t</sub> with
+d<sub>t</sub>&nbsp;&rarr;&nbsp;v<sub>n,t</sub>&nbsp;&ne;&nbsp;v<sub>m,t</sub> and
+d<sub>1</sub>&nbsp;&or;&nbsp;&hellip;&nbsp;&or;&nbsp;d<sub>15</sub>.</li>
+</ul>
+
+<p>Across gates: for g&nbsp;&ge;&nbsp;1 and y&nbsp;&lt;&nbsp;x, the clause
+&not;a<sup>g&minus;1</sup><sub>x</sub>&nbsp;&or;&nbsp;&not;a<sup>g</sup><sub>y</sub>&nbsp;&or;&nbsp;c<sup>g</sup><sub>n&minus;1</sub>:
+if gate g does not take gate g&minus;1 as an operand, its first operand is not
+below that of gate g&minus;1. Every gate is selected by a later gate or is an
+output. Output j has one indicator per candidate node, exactly one of them
+true. The indicator of a gate forces its value to norm(target j); an input is
+a candidate only if it equals target j exactly.</p>
+
+<p>Decoding reads the operands and imm from the model. A gate that is output j
+holds the complement of target j when bit 0 of the target is set, so its imm is
+inverted, and every gate that reads it flips the matching index bit. Other
+gates may take either polarity, and the decoder picks the polarities with the
+most native gates (all choices are tried for up to 16 such gates). The imm bits
+of operand combinations that never occur are free; they are set to make the
+gate native if possible, else to depend on fewer operands, and never so that a
+dependency is added. The decoded program is simulated and checked.</p>
+
+<h3>D.3 Gate count of an S-box and of a class</h3>
+
+<p>For an S-box, k runs 1, 2, &hellip; and the first satisfiable k is the
+minimum. This needs a minimal program to satisfy the instance after rewriting
+it. In a minimal program no gate is unused, constant, equal to an input or
+equal to another gate up to complement, since such a gate could be removed.
+Normalising the values and sorting each gate's operands (a permutation of imm;
+a gate with fewer than three dependencies takes other earlier nodes as dummy
+operands) keeps it a program, and D.5 reorders the gates to meet the ordering
+clauses.</p>
+
+<p>For a class, the instance also has variables for A and B (4&times;4 bits
+each). For each row t it computes y&nbsp;=&nbsp;A&middot;x (XOR chains),
+z&nbsp;=&nbsp;S(y) (for each v and output bit j, a clause: if y&nbsp;=&nbsp;v
+then z<sub>j</sub> is bit j of S(v)) and w&nbsp;=&nbsp;B&middot;z. All 16
+values w(t) must differ, which makes A and B invertible. The columns of A,
+read as 4-bit numbers, increase strictly; the input constant is 0, and the
+output constant is free, so target j at row t is
+w<sub>j</sub>(t)&nbsp;&oplus;&nbsp;w<sub>j</sub>(0). Inputs may be outputs,
+and output j&nbsp;+&nbsp;1 is at a larger node than output j. These
+restrictions lose nothing: column order relabels the inputs, an input constant
+complements inputs (absorbed by imm, or by the output constant for an output
+that is an input), and output order is a row permutation of B. The lower bound
+is L&nbsp;=&nbsp;4&nbsp;&minus;&nbsp;d, where 2<sup>d</sup>&nbsp;&minus;&nbsp;1
+of the 15 components u&middot;S are affine (algebraic degree at most 1). Only
+those can become inputs under some A, and every other output needs its own
+gate.</p>
+
+<p>The class search started at the gate count of the representative itself and
+went down while the instance was satisfiable. Every count from L to one below
+the minimum is unsatisfiable (where the descent stopped above L, the remaining
+counts were run separately) or, for the 245 classes without affine components,
+excluded by the exhaustive search of D.6. A solution is checked by simulation,
+and by brute force over A and the input constant, with B and the output
+constant following from the values.</p>
+
+<h3>D.4 Depth bound in the SAT instance</h3>
+
+<p>For an objective bound D, each gate has variables e<sub>0..D</sub> meaning
+"depth &le; d", with e<sub>0</sub> false, e<sub>D</sub> true and
+e<sub>d</sub>&nbsp;&rarr;&nbsp;e<sub>d+1</sub>. A variable q<sub>s</sub> per
+slot must be true when imm depends on the slot: for each pair of indices that
+differ only in the slot's bit, unequal imm bits imply q<sub>s</sub>. For the
+node x selected in slot s and d&nbsp;&ge;&nbsp;1,
+e<sub>d</sub>&nbsp;&and;&nbsp;q<sub>s</sub>&nbsp;&and;&nbsp;s<sub>x</sub>
+implies depth(x)&nbsp;&le;&nbsp;d&nbsp;&minus;&nbsp;1; for an input this is
+false when d&nbsp;&minus;&nbsp;1&nbsp;&lt;&nbsp;A[x]. Output j at a gate
+requires e<sub>D&minus;T[j]</sub> of that gate (and cannot be a gate if
+D&nbsp;&minus;&nbsp;T[j]&nbsp;&lt;&nbsp;1).</p>
+
+<p>With folding, each node has a polarity bit &phi; (0 for inputs), and its
+actual value is the normalised value XOR &phi;. Each gate has a native
+indicator together with a choice of operand pair, (a,b), (a,c) or (b,c), and
+three free bits F(0,1), F(1,0), F(1,1). If the indicator is set, every row
+must satisfy actual(gate)&nbsp;=&nbsp;F(actual(p), actual(q)) with
+F(0,0)&nbsp;=&nbsp;0. Values are distinct and not constant, so this is exactly
+a native gate. Output j at gate n requires &phi;<sub>n</sub> to be bit 0 of
+target j, and either the native indicator or e<sub>D&minus;T[j]&minus;1</sub>.</p>
+
+<p>At a fixed k, D starts one below the objective of a program already found
+and decreases until the instance is unsatisfiable. At the final D the number
+of native gates is then raised the same way (at least m native indicators,
+with a sequential counter); this only chooses between programs with the same
+objective.</p>
+
+<h3>D.5 Gate order, and what the restrictions keep</h3>
+
+<p>Each search keeps adjacent gates g&nbsp;&minus;&nbsp;1 and g in order when
+gate g can be computed without gate g&nbsp;&minus;&nbsp;1. The SAT instance
+compares their first operands. The exhaustive searches compare their values,
+and in D.7 apply the rule only when gate g reaches the same depth without gate
+g&nbsp;&minus;&nbsp;1 and, for an output, keeps all its native options. Any
+program can be brought into this order. Wherever the rule is violated, swap
+the two gates and compute gate g from operands before gate g&nbsp;&minus;&nbsp;1.
+Values and outputs stay the same, no depth or native option gets worse, and
+later gates are only renumbered. The keys before the pair are unchanged and
+the key at position g&nbsp;&minus;&nbsp;1 decreases, so the sequence of keys
+decreases lexicographically and the swapping stops.</p>
+
+<p>The other restrictions lose nothing at the minimum gate count (D.3). Above
+it, the SAT instance for exactly k gates and the depth search of D.7 still
+require distinct values. Without folding, a repeated value is never needed,
+because a program with fewer gates does as well. With folding, a program could
+compute a value in both polarities so that two outputs become native. Such
+programs are not searched, so the decryption results with extra gates
+(section 3.3 and appendix A.2) hold among programs with distinct values.</p>
+
+<h3>D.6 Exhaustive search over a class</h3>
+
+<pre><code>for each A with columns c0 &lt; c1 &lt; c2 &lt; c3 in 1..15, linearly independent   # 840
+    T[u] = norm(table of parity(u &amp; S(A x)))   for u = 1..15
+    search(vals = [x0, x1, x2, x3], nout = 0, span = [0], ng = 0)
+
+search(vals, nout, span, ng):
+    if nout == 4: report the program; return
+    if K - ng &lt; 4 - nout: return
+    last = vals[-1]
+    for u in 1..15 with u not in span and T[u] not in vals:          # output gate
+        if T[u] is a function of some triple of vals:
+            if ng &gt; 0 and T[u] &lt; last and T[u] is a function of a triple without last:
+                continue
+            search(vals + [T[u]], nout + 1, span + [s ^ u for s in span], ng + 1)
+    if K - ng - 1 &lt; 4 - nout: return                                  # hidden gate
+    for v in the normalised functions of all triples of vals, each once, v not in vals:
+        if ng &gt; 0 and v &lt; last and v is a function of a triple without last:
+            continue
+        search(vals + [v], nout, span, ng + 1)</code></pre>
+
+<p>A triple is three distinct entries of vals, and values are compared as
+unsigned 16-bit integers. The program computes the member
+B&middot;S(A&middot;x)&nbsp;&oplus;&nbsp;b, where the rows of B are the chosen
+u and b is free. Gates need not be used, so finding nothing proves that no
+member has a program of K gates or fewer. A gate whose value is a component is
+tried both as an output and as a hidden gate. A class in which some u&middot;S
+is affine is not handled, since that output would be an input; checking this
+at A&nbsp;=&nbsp;I suffices, because a component stays affine under any A.
+With A fixed to the identity and u restricted to 1, 2, 4, 8 (output j is bit j
+of S, up to complement), the same search gives the gate count of a single
+S-box. Each program found is simulated, and the canonical form (D.8) of its
+member is compared with that of the class.</p>
+
+<h3>D.7 Exhaustive depth search for one S-box</h3>
+
+<p>This has the same structure as D.6, with A the identity and the four
+outputs fixed: the value of output j is norm(output j's table), and its actual
+polarity is kept for the native test. Hidden gates may take either polarity.
+Each value carries a depth: input i has A[i], and any other value has the
+minimum, over all triples that compute it, of one plus the largest depth among
+the operands it depends on (computed from the atoms, D.1).</p>
+
+<pre><code>output gate j (not placed yet, its value not in vals):
+    dall = min depth over all triples computing it;  dold = the same without last
+    natd = min of 1 + max(depth p, depth q) over pairs p &lt; q of vals for which
+           target j = and/or/xor/andnot of actual(p), actual(q),
+           for some polarity of the hidden gates among p, q
+    cost = folding ? min(dall + 1, natd) : dall
+    skip if cost + T[j] &gt; D
+    skip if ng &gt; 0 and dold == dall and value &lt; last
+            and not (folding and one of those pairs contains last)
+
+hidden gate v (a normalised function of a triple, with depth &lt;= D - 1 - min(T)):
+    da = min depth over all triples;  do = the same without last
+    skip if v in vals, or if ng &gt; 0 and do == da and v &lt; last
+
+complete program (4 outputs placed):
+    for each polarity choice of the hidden gates (a single choice without folding):
+        objective = max over outputs j at node o of
+            T[j] + (folding ? min(depth(o) + 1, min over pairs p &lt; q &lt; o with
+                                   target j = native op of actual(p), actual(q)
+                                   of 1 + max(depth p, depth q))
+                            : depth(o))
+        accept if objective &lt;= D</code></pre>
+
+<p>A hidden gate deeper than D&nbsp;&minus;&nbsp;1&nbsp;&minus;&nbsp;min(T) cannot
+feed an output within the bound, and since unused gates are allowed it can be
+left out. Before the leaf the pruning uses only lower bounds of the final
+cost; the leaf computes the cost exactly. For parallel runs, the states after
+two gates are collected first (about 218,000 for the 8-gate searches) and
+searched independently. Each program found is checked against the objective of
+D.1 on its actual polarities.</p>
+
+<h3>D.8 Canonical form and representatives</h3>
+
+<p>The canonical form of S is the lexicographically smallest
+B&middot;S(A&middot;x&nbsp;&oplus;&nbsp;a)&nbsp;&oplus;&nbsp;b over all 20160
+invertible A, all 16 constants a and all B and b. For fixed A and a, the best B
+and b are found greedily. XOR every value with S(a), so that x&nbsp;=&nbsp;0
+maps to 0. Then go through x&nbsp;=&nbsp;1..15, and map each value that is not
+in the span of the earlier ones to the next power of two (1, 2, 4, 8),
+extending linearly. This gives the smallest possible value at each position in
+turn. The 30 representatives missing from Ullrich et al. are canonical forms of
+random permutations, drawn until all 302 classes had appeared.</p>
+
+<h2>Appendix E: Lean proofs</h2>
+
+<p>The main results are checked in Lean&nbsp;4 (version 4.36.0). The proofs
+are at <a href="https://github.com/jkivilin/ternlog-sboxes-lean">github.com/jkivilin/ternlog-sboxes-lean</a>,
+with a copy of this paper. The model follows D.1: values are 16-bit truth
+tables, a program is a list of gates whose operands are inputs or earlier
+gates, and a program computes S if its outputs agree with S on all 16 inputs.
+Proved:</p>
+
+<ul>
+<li>every program of appendices A and C computes its S-box, and every class
+member of appendix C is affine equivalent to its canonical form (with explicit
+A, a, B, b);</li>
+<li>section 3.1: S3, S7, SI3 and SI7 need exactly 8 gates and the other
+twelve Serpent S-boxes exactly 7;</li>
+<li>section 4: for every class, no member has a program with fewer gates than
+the listed one;</li>
+<li>D.8: every canonical form of appendix C is the lexicographically smallest
+member of its class, and the 302 classes cover all 16! permutations;</li>
+<li>section 3.3: the encryption objective is at least 6 and the decryption
+objective at least 4 for programs of any size; the objectives of the programs
+of appendix A; and the lowest objective at the minimum gate count for the
+twelve S-boxes with 7 gates, and for SI3.</li>
+</ul>
+
+<p>The lower bounds come from exhaustive searches written in Lean and proved
+complete for every program of the model: if a search finds nothing, no program
+exists. The symmetry breaking of D.3 and D.5 is therefore not needed. The
+searches prune complements, try independent gates in one fixed order, and
+skip duplicate candidates. A class is searched as a whole: renaming
+the rows by the input map turns any member's program into one that starts from
+four linear functions and reaches component tables. Depths are bounded through
+the final set of values, so the same prunings hold for the depth search.</p>
+
+<p>Running the searches is too slow for Lean's kernel, so their results are
+evaluated by compiled code (<code>native_decide</code>). This adds trust in the
+Lean compiler. Everything else is checked by the kernel, including the
+completeness of the searches. The counting for the coverage of all
+permutations uses Mathlib. A full build takes about 40 CPU-hours, mostly the
+searches for classes 1-8_5 and 1-8_6 and the depth searches.</p>
+
+<p>Not proved in Lean: the lowest objective at 8 gates for S3, S7 and SI7, and
+the results with extra gates in section 3.3. These have 4&ndash;6 hidden gates,
+which is out of reach for the exhaustive searches, and rest on the SAT search
+alone.</p>
+
+</body>
+</html>
+

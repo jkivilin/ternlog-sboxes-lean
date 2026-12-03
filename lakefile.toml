@@ -1,0 +1,25 @@
+name = "TernlogSboxes"
+version = "0.1.0"
+defaultTargets = ["TernlogSboxes"]
+
+# Used only by TernlogCoverage (orbit counting); TernlogSboxes is core-only.
+[[require]]
+name = "mathlib"
+git = "https://github.com/leanprover-community/mathlib4"
+rev = "v4.36.0"
+
+[[lean_lib]]
+name = "TernlogSboxes"
+precompileModules = true
+
+[[lean_lib]]
+name = "TernlogCoverage"
+
+# The modules TernlogCoverage imports, in their own precompiled library: importing
+# from a precompiled library builds its whole shared library. Declared last, since
+# Lake resolves a module to the last library that can build it.
+[[lean_lib]]
+name = "TernlogBase"
+roots = ["TernlogSboxes.Basic", "TernlogSboxes.Classes", "TernlogSboxes.ClassSummary", "TernlogSboxes.CanonMin",
+  "TernlogSboxes.CanonAll", "TernlogSboxes.Orbits"]
+precompileModules = true
